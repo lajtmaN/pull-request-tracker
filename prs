@@ -445,7 +445,8 @@ def notify(changes):
     """Desktop notification for a sync that changed something: macOS or Linux (notify-send), else nothing."""
     if not changes:
         return
-    title = f"prs: {len(changes)} change" + ("s" if len(changes) > 1 else "")
+    # ponytail: osascript can't set the icon (always the sending app's), so the confetti goes in the title
+    title = f"🎉 prs: {len(changes)} change" + ("s" if len(changes) > 1 else "")
     body = "\n".join(" ".join(fmt_change(e).split()) for e in sorted(changes, key=when, reverse=True))
     if sys.platform == "darwin":  # argv, not string-built AppleScript: titles may hold quotes
         cmd = ["osascript", "-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
