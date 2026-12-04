@@ -398,13 +398,18 @@ def last_error():
 
 
 def sync():
-    """Fetch every origin; log what the ones that answered changed. One failing origin leaves the others'
-    PRs syncing: its error goes to sync-error.txt, and only when all fail does this raise."""
-    def one(origin):
+    """Fetch every origin; log what the ones that answered changed. -> (changes, this sync's error or None).
+    One failing origin leaves the others' PRs syncing: its error goes to sync-error.txt, and only when all
+    fail does this raise."""
+    board, _ = replay()  # who may have left; diff_live re-reads the board under the lock
+
+    def one(origin):  # everything an origin needs from its server, so any failure stays with that origin
         try:
-            return FETCH[origin]()
-        except SyncError as ex:
-            return ex
+            me, live, team = FETCH[origin]()
+            gone = [pid for pid, r in board.items() if r.get("origin", "github") == origin and pid not in live]
+            return me, live, team, dict(zip(gone, GONE[origin](gone) if gone else []))
+        except Exception as ex:  # a missing glab or an unexpected payload too, not only an API error
+            return ex if isinstance(ex, SyncError) else SyncError(f"{NAMES[origin]}: {type(ex).__name__}: {ex}"[:120])
     with ThreadPoolExecutor() as pool:
         got = dict(zip(ORIGINS, pool.map(one, ORIGINS)))
     ok = {o: v for o, v in got.items() if not isinstance(v, SyncError)}
@@ -419,16 +424,17 @@ def sync():
         fcntl.flock(fh, fcntl.LOCK_EX)  # live view, /prs and the monitor may sync at the same time
         out = diff_live(ok)
         fh.writelines(json.dumps(e) + "\n" for e in out)
-    return out[:-1]
+    return out[:-1], errs or None
 
 
 def diff_live(synced):
     """Log events that turn the replayed board into the live one. Caller holds the log lock.
-    synced: origin -> (my login there, {id: PR node}, ids that involve me only via a team request)."""
+    synced: origin -> (my login there, {id: PR node}, ids that involve me only via a team request,
+    {id: node saying why it left} for its board PRs missing from the fetch)."""
     board, _ = replay()
     reword = last_wording() != WORDING
     ts, out = now(), []
-    for origin, (me, live, team) in synced.items():
+    for origin, (me, live, team, _) in synced.items():
         for pid, pr in live.items():
             role, wait, why = status(pr, me)
             ev = events(pr)
@@ -455,11 +461,10 @@ def diff_live(synced):
                 repo = pr["repository"]["nameWithOwner"].rsplit("/", 1)[1]  # GitLab: group/subgroup/project
                 out.append({"ts": ts, "ev": "set", "id": pid, "f": diff,
                             "key": f"{repo}{'!' if origin == 'gitlab' else '#'}{pr['number']}"})
-    for origin, (me, live, _) in synced.items():  # an origin that failed to sync loses none of its PRs
-        gone = [pid for pid, r in board.items() if r.get("origin", "github") == origin and pid not in live]
-        if not gone:
-            continue
-        for pid, n in zip(gone, GONE[origin](gone)):  # learn why it left: merged / closed / no longer involves me
+    for origin, (me, _, _, left) in synced.items():  # an origin that failed to sync loses none of its PRs
+        for pid, n in left.items():  # why it left: merged / closed / no longer involves me
+            if pid not in board:  # a sync running alongside already logged it
+                continue
             n = n or {"state": "DELETED"}
             closer = (n.get("mergedBy") or ((n.get("timelineItems") or {}).get("nodes") or [{}])[-1].get("actor") or {}).get("login")
             out.append({"ts": ts, "ev": "gone", "id": pid, "key": board[pid]["key"],
@@ -779,21 +784,24 @@ def test():
     assert ci_state(gl_pr(mr(pipeline=None))) is None and ci_state(gl_pr(mr(pipeline="RUNNING"))) == "PENDING"
     assert str(sync_error("glab: 401 Unauthorized", "GitLab")) == "GitLab: 401 Unauthorized"
     checks += 3
-    global LOG, TEAMS, ORIGINS, SHOW_ORIGIN
-    saved = LOG, TEAMS, ORIGINS, SHOW_ORIGIN
+    global LOG, ERR, TEAMS, ORIGINS, SHOW_ORIGIN
+    saved = LOG, ERR, TEAMS, ORIGINS, SHOW_ORIGIN, dict(FETCH), dict(GONE)
+    tmp = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"prs-test-{os.getpid()}")
     try:
-        LOG = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"prs-test-{os.getpid()}.jsonl")
+        LOG, ERR, ORIGINS = tmp + ".jsonl", tmp + ".err", ["github", "gitlab"]
         p = {**pr("bob", reqs=["team-x"]), "title": "t", "url": "u", "updatedAt": now(), "number": 1,
              "repository": {"nameWithOwner": "o/r"}, "closingIssuesReferences": {"totalCount": 0, "nodes": []}}
         g = {**gl_pr(mr("bob", reviewers=[("me", "UNREVIEWED")])), "updatedAt": now()}
-        with open(LOG, "w") as fh:
-            fh.writelines(json.dumps(e) + "\n" for e in diff_live({"github": (me, {"a": p, "b": p}, {"a"}),
-                                                                   "gitlab": ("me", {g["id"]: g}, set())}))
+        def fails(ex):
+            def f(*_):
+                raise ex
+            return f
+        FETCH.update(github=lambda: (me, {"a": p, "b": p}, {"a"}), gitlab=lambda: ("me", {g["id"]: g}, set()))
+        assert sync()[1] is None and not os.path.exists(ERR)
         def board():
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 show()
             return out.getvalue()
-        ORIGINS = ["github", "gitlab"]
         assert "web!7" in board() and " gitlab " in board() and "ORIGIN" in board(), board()
         TEAMS = False
         assert hidden_ids() == {"a"}
@@ -802,16 +810,32 @@ def test():
         assert hidden_ids() == {"a", "b"} and "r#1" not in board() and "web!7" in board()
         ORIGINS, SHOW_ORIGIN = ["github"], ""
         assert hidden_ids() == {g["id"]} and "web!7" not in board() and "ORIGIN" not in board()
-        asked = []  # gitlab failed to sync: its PRs stay; only github's vanished one is looked up
+        ORIGINS = ["github", "gitlab"]
+        # one origin failing in any way (here: glab not installed) leaves the other syncing, and its PRs stay
+        asked = []
         GONE["github"] = lambda ids: asked.extend(ids) or [{"state": "MERGED", "mergedBy": {"login": "bob"}}]
-        with open(LOG, "a") as fh:
-            fh.writelines(json.dumps(e) + "\n" for e in diff_live({"github": (me, {"a": p}, {"a"})}))
-        assert asked == ["b"] and set(replay()[0]) == {"a", g["id"]}, (asked, replay()[0])
-        checks += 6
+        FETCH.update(github=lambda: (me, {"a": {**p, "title": "t2"}}, {"a"}), gitlab=fails(FileNotFoundError("glab")))
+        changes, err = sync()
+        assert asked == ["b"] and set(replay()[0]) == {"a", g["id"]} and replay()[0]["a"]["title"] == "t2", replay()[0]
+        assert err.startswith("GitLab: FileNotFoundError") and err in last_error(), (err, last_error())
+        # its lookup of why a PR left failing is that origin failing too: the other still logs
+        FETCH.update(github=lambda: (me, {"a": {**p, "title": "t3"}}, {"a"}), gitlab=lambda: ("me", {}, set()))
+        GONE["gitlab"] = fails(SyncError("GitLab: 429"))
+        assert sync()[1] == "GitLab: 429" and replay()[0]["a"]["title"] == "t3" and g["id"] in replay()[0]
+        FETCH["github"] = fails(SyncError("GitHub rate limit"))
+        try:
+            sync()
+            raise AssertionError("all origins failed but sync() did not raise")
+        except SyncError as ex:
+            assert str(ex) == "GitHub rate limit; GitLab: 429", ex
+        checks += 9
     finally:
-        os.remove(LOG)
-        LOG, TEAMS, ORIGINS, SHOW_ORIGIN = saved
-        GONE["github"] = gh_gone
+        for f in (tmp + ".jsonl", tmp + ".err"):
+            if os.path.exists(f):
+                os.remove(f)
+        LOG, ERR, TEAMS, ORIGINS, SHOW_ORIGIN, fetch_saved, gone_saved = saved
+        FETCH.update(fetch_saved)
+        GONE.update(gone_saved)
     print(f"ok {len(cases)} status cases + {len(gl_cases)} GitLab cases + {checks} helper checks")
 
 if __name__ == "__main__":
@@ -827,16 +851,17 @@ if __name__ == "__main__":
         for e in sorted([e for e in lines if visible(e) and e["id"] not in hide][-int(sys.argv[2] if len(sys.argv) > 2 else 20):], key=when, reverse=True):
             print(fmt_change(e))
     elif cmd == "sync":
-        changes, hide = sync(), hidden_ids()
+        (changes, err), hide = sync(), hidden_ids()
         for e in changes:
             if visible(e) and e["id"] not in hide:
                 print(fmt_change(e))
-        if last_error():  # one origin failed, the others synced
-            sys.exit(f"SyncError: {last_error().split(' ', 1)[1]}")
+        if err:  # one origin failed, the others synced
+            sys.exit(f"SyncError: {err}")
     elif cmd == "once" or not sys.stdout.isatty():  # piped / /prs skill: one shot
         # reuse the last sync by anyone (e.g. a live view) unless it is older than PRS_MAX_AGE minutes
         _, last = replay()
-        if "--force" in sys.argv or not last or secs_since(last) > 60 * int(os.environ.get("PRS_MAX_AGE", "30")):
+        if ("--force" in sys.argv or not last or last_error()  # a failed origin is retried at once
+                or secs_since(last) > 60 * int(os.environ.get("PRS_MAX_AGE", "30"))):
             try:
                 sync()
             except SyncError:
@@ -877,8 +902,7 @@ if __name__ == "__main__":
         signal.signal(signal.SIGWINCH, lambda *_: os.write(wake_w, b"."))
         def bg_sync():
             try:
-                sync()
-                state["err"] = None
+                state["err"] = sync()[1]  # one origin failing shows "retry in" too
             except Exception as ex:  # rate limit / network blip: keep showing the last known board
                 state["err"] = ex
                 if not isinstance(ex, SyncError):  # sync() records its own; record the rest too
