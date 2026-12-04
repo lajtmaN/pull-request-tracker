@@ -444,12 +444,11 @@ def fmt_change(e, urls=None):
 NOTIFIER = os.path.expanduser("~/Applications/prs-notifier.app/Contents/MacOS/terminal-notifier")
 
 
-def notify(changes):
-    """Desktop notification for a sync that changed something: macOS or Linux (notify-send), else nothing."""
-    if not changes:
+def notify(body):
+    """Desktop notification: macOS or Linux (notify-send), else nothing. Empty body: nothing."""
+    if not body:
         return
     title = "Git Tracker"
-    body = "\n".join(" ".join(fmt_change(e).split()) for e in sorted(changes, key=when, reverse=True))
     if os.path.exists(NOTIFIER):  # built by ./make-notifier: same, with a confetti icon
         cmd = [NOTIFIER, "-title", title, "-message", body]
     elif sys.platform == "darwin":  # argv, not string-built AppleScript: titles may hold quotes
@@ -701,7 +700,8 @@ if __name__ == "__main__":
         def bg_sync():
             try:
                 hide = hidden_ids()
-                notify([e for e in sync() if visible(e) and e["id"] not in hide])
+                changes = [e for e in sync() if visible(e) and e["id"] not in hide]
+                notify("\n".join(" ".join(fmt_change(e).split()) for e in sorted(changes, key=when, reverse=True)))
                 state["err"] = None
             except Exception as ex:  # rate limit / network blip: keep showing the last known board
                 state["err"] = ex
@@ -710,7 +710,10 @@ if __name__ == "__main__":
             state["next"] = time.time() + interval
             os.write(wake_w, b".")
         try:
-            _, last = replay()  # reuse a sync younger than one interval, e.g. from another live view
+            board, last = replay()  # reuse a sync younger than one interval, e.g. from another live view
+            hide = hidden_ids()
+            waits = [pr["wait"] for pid, pr in board.items() if pid not in hide]
+            notify(f"Started: {waits.count('ME')} your move, {waits.count('THEM')} their move")
             state = {"err": None, "next": (time.time() - secs_since(last) + interval) if last else 0}
             worker = None
             src = os.path.realpath(__file__)
