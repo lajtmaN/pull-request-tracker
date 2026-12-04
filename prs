@@ -13,11 +13,12 @@ The log (log.jsonl) is the source of truth; the board is a replay of it.
 See CLAUDE.md for the rules and the output format.
 """
 from concurrent.futures import ThreadPoolExecutor
-import contextlib, fcntl, io, json, os, re, shutil, subprocess, sys, time, zlib
+import contextlib, fcntl, io, json, os, re, select, shutil, signal, subprocess, sys, threading, time, zlib
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.realpath(__file__))  # realpath: works via the ~/.local/bin symlink
 LOG = os.path.join(HERE, "log.jsonl")
+LOG_LOCK = threading.Lock()  # live view: the sync thread appends while the UI thread reads
 
 
 def load_env(path):
@@ -285,7 +286,7 @@ def sync():
         raise
     if os.path.exists(ERR):
         os.remove(ERR)
-    with open(LOG, "a") as fh:
+    with LOG_LOCK, open(LOG, "a") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)  # live view, /prs and the monitor may sync at the same time
         out = diff_live(me, live, team)
         fh.writelines(json.dumps(e) + "\n" for e in out)
@@ -649,7 +650,7 @@ if __name__ == "__main__":
         interval = int(os.environ.get("PRS_INTERVAL", "60"))
         def render(status):
             buf = io.StringIO()  # render off-screen, then write once so the redraw doesn't flicker
-            with contextlib.redirect_stdout(buf):
+            with LOG_LOCK, contextlib.redirect_stdout(buf):
                 show(live=True)
                 print("\n" + paint("RECENT CHANGES", "1"))
                 print("  " + dim(CHANGE_COLS, True))
@@ -669,41 +670,52 @@ if __name__ == "__main__":
         sys.stdout.write("\033[?1049h\033[?25l")  # alternate screen like top/less, hide cursor
         keys = sys.stdin.isatty()
         if keys:  # read single keypresses without Enter; Ctrl-C still interrupts
-            import select, termios, tty
+            import termios, tty
             tty_saved = termios.tcgetattr(sys.stdin)
             tty.setcbreak(sys.stdin)
+        # sync runs in a thread so the board keeps redrawing (resize, keys) while gh is busy;
+        # the thread and SIGWINCH wake the loop through this pipe
+        wake_r, wake_w = os.pipe()
+        signal.signal(signal.SIGWINCH, lambda *_: os.write(wake_w, b"."))
+        def bg_sync():
+            try:
+                sync()
+                state["err"] = None
+            except Exception as ex:  # rate limit / network blip: keep showing the last known board
+                state["err"] = ex
+                if not isinstance(ex, SyncError):  # sync() records its own; record the rest too
+                    open(ERR, "w").write(f"{now()} {str(ex)[:100]}\n")
+            state["next"] = time.time() + interval
+            os.write(wake_w, b".")
         try:
             _, last = replay()  # reuse a sync younger than one interval, e.g. from another live view
-            err, next_sync = None, (time.time() - secs_since(last) + interval) if last else 0
+            state = {"err": None, "next": (time.time() - secs_since(last) + interval) if last else 0}
+            worker = None
             src = os.path.realpath(__file__)
             started = os.path.getmtime(src)
             while True:
-                if os.path.getmtime(src) != started:  # script was edited: restart on the new code
+                busy = worker is not None and worker.is_alive()
+                if os.path.getmtime(src) != started and not busy:  # script was edited: restart on the new code
                     if keys:
                         termios.tcsetattr(sys.stdin, termios.TCSADRAIN, tty_saved)
                     os.execv(sys.executable, [sys.executable, src] + sys.argv[1:])
-                if time.time() >= next_sync:
-                    render("syncing with GitHub…")  # last known board shows instantly while gh runs
-                    try:
-                        sync()
-                        err = None
-                    except Exception as ex:  # rate limit / network blip: keep showing the last known board
-                        err = ex
-                        if not isinstance(ex, SyncError):  # sync() records its own; record the rest too
-                            open(ERR, "w").write(f"{now()} {str(ex)[:100]}\n")
-                    next_sync = time.time() + interval
-                wait_s = int(next_sync - time.time())
-                render(f"retry in {wait_s}s" if err else f"next sync in {wait_s}s (every {interval}s)")
-                # redraw from the log every 5s so the ages tick, or at once on a keypress
-                if keys and select.select([sys.stdin], [], [], 5)[0]:
+                if time.time() >= state["next"] and not busy:
+                    worker, busy = threading.Thread(target=bg_sync, daemon=True), True
+                    worker.start()
+                wait_s = int(state["next"] - time.time())
+                render("syncing with GitHub…" if busy else f"retry in {wait_s}s" if state["err"]
+                       else f"next sync in {wait_s}s (every {interval}s)")
+                # redraw from the log every 5s so the ages tick, or at once on a keypress, resize or finished sync
+                ready = select.select([sys.stdin, wake_r] if keys else [wake_r], [], [], 5)[0]
+                if wake_r in ready:
+                    os.read(wake_r, 1024)
+                if sys.stdin in ready:
                     key = os.read(sys.stdin.fileno(), 1)
                     if key in (b"\n", b"\r"):  # Enter: sync now
-                        next_sync = 0
+                        state["next"] = 0
                     elif key in (b"t", b"T"):  # display filter only: no re-sync
                         TEAMS = not TEAMS
                         os.environ["PRS_TEAM_REVIEWS"] = "1" if TEAMS else "0"  # survives a restart on edit
-                elif not keys:
-                    time.sleep(5)
         except KeyboardInterrupt:
             pass
         finally:  # back to the normal screen, exactly as it was before prs started
