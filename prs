@@ -750,7 +750,7 @@ def test():
                 "draft": False, "conflicts": False, "detailedMergeStatus": "MERGEABLE",
                 "approvalsLeft": left, "resolvableDiscussionsCount": 0, "resolvedDiscussionsCount": 0,
                 "project": {"fullPath": "grp/sub/web"}, "author": user(author),
-                "approvedBy": {"nodes": [user(u) for u in approved_by]},
+                "approvedBy": {"nodes": [user(u, u.endswith("bot")) for u in approved_by]},
                 "reviewers": {"nodes": [{**user(u, u.endswith("bot")), "mergeRequestInteraction": {"reviewState": st}}
                                         for u, st in reviewers]},
                 "headPipeline": pipeline and {"status": pipeline}, "notes": {"nodes": list(notes)}, **kw}
@@ -779,11 +779,57 @@ def test():
          ("R", "THEM", "bob to merge (you approved)")),
         (mr("bob", notes=[note("1", "bob", "title", "marked this merge request as **ready**")]),
          ("R", "THEM", "bob to act (not your review)")),
+        # an unapproval withdraws only that approval
+        (mr(reviewers=[("x", "UNAPPROVED"), ("y", "APPROVED")], approved_by=["y"],
+            notes=[note("1", "x", "approved"), note("2", "x", "unapproved"), note("3", "y", "approved")]),
+         ("A", "ME", "merge (approved by y)")),
+        # a bot's approval or anyone still requesting changes is not approved
+        (mr(reviewers=[("x", "UNREVIEWED")], approved_by=["duo-bot"], notes=[note("1", "me", "commit")]),
+         ("A", "THEM", "x to review")),
+        (mr(reviewers=[("x", "APPROVED"), ("y", "REQUESTED_CHANGES")], approved_by=["x"],
+            notes=[note("1", "y", "requested_changes"), note("2", "x", "approved")]),
+         ("A", "ME", "reply to x")),  # not "merge": y still requests changes
+        (mr(reviewers=[("x", "REVIEW_STARTED"), ("y", "UNAPPROVED")], notes=[note("1", "me", "commit")]),
+         ("A", "THEM", "x, y to review")),
+        # the author's notes answer a review; they are not one
+        (mr("bob", reviewers=[("me", "REVIEWED")], notes=[note("2", "me"), note("3", "bob")]), ("R", "ME", "reply to bob")),
     ]
     for i, (m, want) in enumerate(gl_cases):
         got = status(gl_pr(m), me)
         assert got == want, f"gitlab case {i}: {got} != {want}"
-    assert [e[2] for e in events(gl_pr(gl_cases[-1][0]))] == ["ready"]
+    assert [e[2] for e in events(gl_pr(mr("bob", notes=[note("1", "bob", "title", "marked this merge request as **ready**"),
+                                                        note("2", "bob", "reviewer", "requested review from @x")])))] == ["ready", "request"]
+    for pipe, want in [("CANCELED", "FAILURE"), ("SKIPPED", "SUCCESS"), ("MANUAL", "SUCCESS"), ("FAILED", "FAILURE")]:
+        assert ci_state(gl_pr(mr(pipeline=pipe))) == want, pipe
+    assert gl_pr(mr(detailedMergeStatus="CHECKING"))["mergeable"] == "UNKNOWN"
+    assert gl_pr(mr(conflicts=True, detailedMergeStatus="CHECKING"))["mergeable"] == "CONFLICTING"
+    # discovery and gone lookups, with glab stubbed
+    global glql
+    real_glql = glql
+    try:
+        mine, review = {"id": "m1"}, {"id": "m2"}
+        replies = {"currentUser": {"username": "me", "authoredMergeRequests": {"nodes": [mine, review]},
+                                   "reviewRequestedMergeRequests": {"nodes": [review]}}}
+        def glql(q):
+            if "currentUser" in q:
+                return replies
+            pid = json.loads(re.search(r'id:("[^"]*")', q).group(1))
+            if "...G" in q:  # m2 vanished between the two queries: skipped
+                return {"mergeRequest": mr(id=pid) if pid == "m1" else None}
+            return {"mergeRequest": {"m1": {"state": "merged", "mergeUser": {"username": "bob"}},
+                                     "m2": {"state": "opened", "mergeUser": None}}.get(pid)}
+        who, live, team = gl_fetch()
+        assert (who, list(live), team) == ("me", ["m1"], set()), (who, live, team)
+        assert gl_gone(["m1", "m2", "m3"]) == [{"state": "MERGED", "mergedBy": {"login": "bob"}},
+                                               {"state": "OPEN", "mergedBy": None}, None]
+        replies = {"currentUser": None}
+        try:
+            gl_fetch()
+            raise AssertionError("an anonymous glab did not fail")
+        except SyncError as ex:
+            assert "not logged in" in str(ex)
+    finally:
+        glql = real_glql
     assert ci_state(gl_pr(mr(pipeline=None))) is None and ci_state(gl_pr(mr(pipeline="RUNNING"))) == "PENDING"
     assert str(sync_error("glab: 401 Unauthorized", "GitLab")) == "GitLab: 401 Unauthorized"
     checks += 3
@@ -836,7 +882,16 @@ def test():
         with open(LOG, "w") as fh:
             fh.writelines(json.dumps(e) + "\n" for e in diff_live({"gitlab": ("me", {"q": gl_pr(q("1"))}, set(), {})}))
         assert [e for e in diff_live({"gitlab": ("me", {"q": gl_pr(q("2"))}, set(), {})}) if e["ev"] == "set"] == []
-        checks += 10
+        # rows logged before GitLab support have no origin: they are GitHub's
+        with open(LOG, "w") as fh:
+            fh.write(json.dumps({"ts": now(), "ev": "set", "id": "old", "key": "r#9", "f": {"team": False}}) + "\n")
+        ORIGINS = ["gitlab"]
+        assert hidden_ids() == {"old"}
+        ORIGINS, asked = ["github", "gitlab"], []
+        FETCH.update(github=lambda: (me, {}, set()), gitlab=lambda: ("me", {}, set()))
+        GONE.update(github=lambda ids: asked.extend(ids) or [None] * len(ids), gitlab=fails(AssertionError("asked gitlab")))
+        assert sync()[1] is None and asked == ["old"] and hidden_ids() == set()
+        checks += 12
     finally:
         for f in (tmp + ".jsonl", tmp + ".err"):
             if os.path.exists(f):
