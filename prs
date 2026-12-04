@@ -260,7 +260,7 @@ def gh_gone(ids):
 
 GL_FIELDS = """
 fragment G on MergeRequest {
-  id iid title webUrl updatedAt draft conflicts mergeStatusEnum detailedMergeStatus
+  id iid title webUrl createdAt draft conflicts mergeStatusEnum detailedMergeStatus
   approvalsLeft resolvableDiscussionsCount resolvedDiscussionsCount
   project { fullPath } author { username bot human }
   approvedBy { nodes { username bot human } }
@@ -300,7 +300,10 @@ def gl_pr(m):
     open_threads = (m["resolvableDiscussionsCount"] or 0) - (m["resolvedDiscussionsCount"] or 0)
     ci = GL_CI.get(m["headPipeline"]["status"], "PENDING") if m["headPipeline"] else None
     return {
-        "id": m["id"], "number": m["iid"], "title": m["title"], "url": m["webUrl"], "updatedAt": m["updatedAt"],
+        "id": m["id"], "number": m["iid"], "title": m["title"], "url": m["webUrl"],
+        # last human activity when no note maps to one: GitLab's updatedAt also moves on labels and edits,
+        # and every move would log a "changed" line (GitHub always has its commits in the timeline)
+        "updatedAt": m["createdAt"],
         "isDraft": m["draft"], "repository": {"nameWithOwner": m["project"]["fullPath"]},
         "author": gl_user(m["author"]), "origin": "gitlab",
         # stale-but-set conflicts stay; while GitLab rechecks, UNKNOWN keeps an earlier conflict (no flip-flop)
@@ -743,7 +746,7 @@ def test():
     note = lambda t, who, action=None, body="", bot=False: {"url": f"n{t}", "createdAt": t, "system": action is not None,
         "body": body, "systemNoteMetadata": action and {"action": action}, "author": user(who, bot)}
     def mr(author="me", notes=(), reviewers=(), approved_by=(), left=0, pipeline="SUCCESS", **kw):
-        return {"id": "gid://gitlab/MergeRequest/1", "iid": "7", "title": "t", "webUrl": "u", "updatedAt": "0",
+        return {"id": "gid://gitlab/MergeRequest/1", "iid": "7", "title": "t", "webUrl": "u", "createdAt": "0",
                 "draft": False, "conflicts": False, "mergeStatusEnum": "CAN_BE_MERGED", "detailedMergeStatus": "MERGEABLE",
                 "approvalsLeft": left, "resolvableDiscussionsCount": 0, "resolvedDiscussionsCount": 0,
                 "project": {"fullPath": "grp/sub/web"}, "author": user(author),
@@ -828,7 +831,12 @@ def test():
             raise AssertionError("all origins failed but sync() did not raise")
         except SyncError as ex:
             assert str(ex) == "GitHub rate limit; GitLab: 429", ex
-        checks += 9
+        # a GitLab MR nobody has acted on yet: GitLab bumping updatedAt (a label, an edit) is no change
+        q = lambda upd: {**mr("bob", reviewers=[("me", "UNREVIEWED")], updatedAt=upd), "createdAt": "2026-01-01T00:00:00Z"}
+        with open(LOG, "w") as fh:
+            fh.writelines(json.dumps(e) + "\n" for e in diff_live({"gitlab": ("me", {"q": gl_pr(q("1"))}, set(), {})}))
+        assert [e for e in diff_live({"gitlab": ("me", {"q": gl_pr(q("2"))}, set(), {})}) if e["ev"] == "set"] == []
+        checks += 10
     finally:
         for f in (tmp + ".jsonl", tmp + ".err"):
             if os.path.exists(f):
