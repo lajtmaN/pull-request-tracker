@@ -448,8 +448,7 @@ def notify(changes):
     """Desktop notification for a sync that changed something: macOS or Linux (notify-send), else nothing."""
     if not changes:
         return
-    # ponytail: osascript can't set the icon (always the sending app's), so the confetti goes in the title
-    title = f"🎉 prs: {len(changes)} change" + ("s" if len(changes) > 1 else "")
+    title = "Git Tracker"
     body = "\n".join(" ".join(fmt_change(e).split()) for e in sorted(changes, key=when, reverse=True))
     if os.path.exists(NOTIFIER):  # built by ./make-notifier: same, with a confetti icon
         cmd = [NOTIFIER, "-title", title, "-message", body]
