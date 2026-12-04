@@ -34,8 +34,8 @@ load_env(os.path.join(HERE, ".env"))
 ORGS = [o for o in os.environ.get("PRS_ORGS", "").split(",") if o]  # empty: every org you can see
 TEAMS = os.environ.get("PRS_TEAM_REVIEWS", "1") != "0"  # 0: hide PRs that only involve me via a team review request
 NAMES = {"github": "GitHub", "gitlab": "GitLab"}
-ORIGINS = [o.strip().lower() for o in os.environ.get("PRS_ORIGINS", "github").split(",") if o.strip()]
-if not ORIGINS or set(ORIGINS) - set(NAMES):
+ORIGINS = list(dict.fromkeys(o.strip().lower() for o in (os.environ.get("PRS_ORIGINS") or "github").split(",") if o.strip()))
+if set(ORIGINS) - set(NAMES):
     sys.exit(f"PRS_ORIGINS={os.environ.get('PRS_ORIGINS')}: use github, gitlab or github,gitlab")
 SHOW_ORIGIN = os.environ.get("PRS_SHOW_ORIGIN", "").lower()  # live view, o: show only this origin ("" = all)
 SHOW_ORIGIN = SHOW_ORIGIN if SHOW_ORIGIN in ORIGINS else ""
@@ -74,7 +74,8 @@ def sync_error(stderr, host="GitHub"):
     m = GATEWAY.search(stderr or "")
     if m:  # GitHub sends an HTML error page when a heavy query times out on its side
         return SyncError(f"{host} {(m.group(1) or m.group(2)).strip()} (its servers timed out; usually passes on the next try)")
-    if host == "GitLab":
+    if host == "GitLab":  # glab prints "glab: <message>" next to the JSON body; the message reads better
+        err = [l for l in stderr.splitlines() if l.startswith("glab: ")][-1:] or err
         return SyncError("GitLab: " + err[0].removeprefix("glab: ")[:100])
     if "rate limit" not in stderr.lower():
         return SyncError(err[0].removeprefix("gh: ")[:100])
@@ -458,7 +459,7 @@ def diff_live(synced):
                     diff["type"] = "reworded" if "why" in diff else "backfill"
                 else:
                     diff["type"] = change_type(known, diff, ev, snap, old)
-                    diff["by"] = change_by(known, diff, ev, snap, old, pr["author"]["login"], me)
+                    diff["by"] = change_by(known, diff, ev, snap, old, pr["author"]["login"], me, origin)
                 diff.setdefault("wait", wait)  # every line carries the resulting state
                 diff.setdefault("why", why)
                 repo = pr["repository"]["nameWithOwner"].rsplit("/", 1)[1]  # GitLab: group/subgroup/project
@@ -514,13 +515,13 @@ TYPE_COLORS = {"32": ("approved", "merged", "CI fixed", "CI passed", "no conflic
 TYPE_COLOR = {t: c for c, ts in TYPE_COLORS.items() for t in ts}
 
 
-def change_by(known, diff, ev, snap, old, author, me):
-    """Who caused this change: a login, 'me', 'github' (CI/conflicts) or '—'."""
+def change_by(known, diff, ev, snap, old, author, me, origin="github"):
+    """Who caused this change: a login, 'me', the origin ('github'/'gitlab': CI, conflicts) or '—'."""
     whys = (snap["why"], old.get("why"))
     if ("at" in diff or not known) and ev:
         who = ev[-1][1]
     elif CI_WHY in whys or CONFLICT_WHY in whys or set(diff) == {"ci"}:
-        return "github"
+        return origin
     elif DRAFT_WHY in whys or "title" in diff:
         who = author
     else:
@@ -606,7 +607,7 @@ def age_color(ts):
 
 
 def person_color(who):
-    return "2" if who in ("me", "you", "github", "—") else PALETTE[zlib.crc32(who.encode()) % len(PALETTE)]
+    return "2" if who in ("me", "you", "—", *NAMES) else PALETTE[zlib.crc32(who.encode()) % len(PALETTE)]
 
 
 def show(live=False):
@@ -718,6 +719,7 @@ def test():
             (change_by(True, {"at": 1}, [("1", "me", "push", None, None)], snap, {}, "me", "me"), "me"),
             (change_by(True, {"why": 1}, [], snap, {"why": CI_WHY}, "me", "me"), "github"),
             (change_by(True, {"ci": 1}, [], snap, {}, "me", "me"), "github"),
+            (change_by(True, {"ci": 1}, [], snap, {}, "me", "me", "gitlab"), "gitlab"),
             (visible({"ev": "set", "f": {"type": "reworded"}}), False),
             (visible({"ev": "set", "f": {"type": "backfill"}}), False)]:
         assert got == want, (got, want); checks += 1
@@ -832,6 +834,8 @@ def test():
         glql = real_glql
     assert ci_state(gl_pr(mr(pipeline=None))) is None and ci_state(gl_pr(mr(pipeline="RUNNING"))) == "PENDING"
     assert str(sync_error("glab: 401 Unauthorized", "GitLab")) == "GitLab: 401 Unauthorized"
+    assert str(sync_error('glab: Field x is unknown\n{"errors":[{"message":"Field x is unknown"}]}', "GitLab")) == \
+        "GitLab: Field x is unknown"
     checks += 3
     global LOG, ERR, TEAMS, ORIGINS, SHOW_ORIGIN
     saved = LOG, ERR, TEAMS, ORIGINS, SHOW_ORIGIN, dict(FETCH), dict(GONE)

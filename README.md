@@ -81,8 +81,9 @@ the other keeps syncing and the error is shown in red under the board.
 
 On GitLab the same rules apply, read from the merge request's notes, reviewers and approvals: an approval note is
 an approval, "requested changes" is changes requested, an unapproval withdraws an approval, and a comment by anyone
-but the author counts as a review comment. The PR is approved when GitLab's approval rules are met. GitLab has no
-team review requests, and its GraphQL API has no link from a merge request to the issues it closes, so the ISSUE
+but the author counts as a review comment. The PR is approved when GitLab's approval rules are met. A GitLab PR shows up
+while you are its author or an assigned reviewer; commenting or approving without being a reviewer doesn't add it
+(GitLab's API can't search by "reviewed by me"). GitLab has no team review requests, and its GraphQL API has no link from a merge request to the issues it closes, so the ISSUE
 column is `—` for GitLab PRs and closed GitLab PRs show no closer.
 
 ## How it works

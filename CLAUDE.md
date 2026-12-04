@@ -2,7 +2,8 @@
 
 Tracks the user's open PRs on GitHub (`gh`, login override `PRS_ME`) and/or GitLab (`glab`), per `PRS_ORIGINS`
 (github | gitlab | github,gitlab): authored ones, plus ones where review was requested from them or they have
-reviewed. GitLab merge requests are called PRs everywhere; their key is `project!iid`. `gl_pr()` reshapes a GitLab MR
+reviewed (on GitLab: only while they are an assigned reviewer; GraphQL has no "reviewed by me" filter).
+GitLab merge requests are called PRs everywhere; their key is `project!iid`. `gl_pr()` reshapes a GitLab MR
 into a GitHub search node, so `status()` and everything after it serve both. Settings live in the git-ignored `.env` (template: `.env.example`)
 (`PRS_ORGS`, `PRS_STRIP_PREFIX`, …; see README). `log.jsonl` and `.env` are private: never commit them.
 
@@ -13,7 +14,7 @@ into a GitHub search node, so `status()` and everything after it serve both. Set
     (stage = awaiting | inreview | ready, for viewers such as the daily brief's PR groups; draft = isDraft) (type = kind of change, link = the review/comment that caused it, team = only a team review request involves me) (origin = github | gitlab; missing = github)
   - `{"ev":"gone","id","key","ts","f":{"why":"merged|closed|untracked"}}`
   - `{"ev":"sync","ts","n"}` heartbeat
-- `sync-error.txt` — the last failed sync (`<ts> <message>`, rate limits named, e.g. "GitHub rate limit (short-term secondary limit; …)"; GitLab errors start "GitLab: "; with both origins, one failing leaves the other syncing and its error lands here); removed by the next good sync. The board shows it in red after "synced … ago"; the brief's local PR page shows it too. Git-ignored.
+- `sync-error.txt` — the last failed sync (`<ts> <message>`, rate limits named, e.g. "GitHub rate limit (short-term secondary limit; …)"; GitLab errors name GitLab; with both origins, one failing leaves the other syncing and its error lands here); removed by the next good sync. The board shows it in red after "synced … ago"; the brief's local PR page shows it too. Git-ignored.
   The board is a replay of this log. Never edit or truncate it by hand unless the user explicitly asks
   (then back it up first and rewrite under the log's flock). To restore after
   a lost session or in the morning, just run `prs`: it replays the log and syncs.
@@ -46,7 +47,7 @@ rules met by a human and no reviewer requesting changes; open threads block only
 ## Recent changes line
 `WHEN  PR  TYPE  BY  NEXT` under a RECENT CHANGES heading. WHEN = when the GitHub event happened
 (sync time for state changes like CI), newest first. TYPE = what happened. BY = who did it (`you`, a
-login, `github` for CI/conflicts, `—` unknown; the log stores `me`). NEXT = the step it left the PR on,
+login, `github`/`gitlab` for CI/conflicts, `—` unknown; the log stores `me`). NEXT = the step it left the PR on,
 without the reason: "bob to review", or "you to …" when it is the user's move. Merged/closed have no NEXT.
 Types: approved, changes req, commented, dismissed, pushed, requested, ready, opened, tracked,
 CI failed, CI fixed, CI running, CI passed, CI started (hidden), conflict, no conflict, draft, retitled, changed, linked, unlinked,
