@@ -6,6 +6,7 @@ review was requested from them or they have reviewed. Settings live in the git-i
 
 ## Files
 - `prs` — the CLI (symlink it onto your PATH). Bare `prs` = live board. `once`, `show` (offline), `sync`, `log [N]`, `test`.
+- `make-notifier` — builds `~/Applications/prs-notifier.app` (terminal-notifier with a 🎉 icon); `notify()` uses it when present.
 - `log.jsonl` — append-only change log, the **source of truth**. One JSON object per line:
   - `{"ev":"set","id","key","ts","f":{changed fields}}` fields: title url role wait why at issue author ci team stage draft type by link
     (stage = awaiting | inreview | ready, for viewers such as the daily brief's PR groups; draft = isDraft) (type = kind of change, link = the review/comment that caused it, team = only a team review request involves me)

@@ -54,6 +54,10 @@ prs test                                 # self-check of the status rules
 
 Piped output (`prs | less`) is always a one-shot board.
 
+On macOS, notifications come from Script Editor by default. For a 🎉 icon run
+`brew install terminal-notifier && ./make-notifier`: it builds `~/Applications/prs-notifier.app`, which `prs` then
+uses. Allow it once under System Settings → Notifications.
+
 ## Configuration
 
 Copy [.env.example](.env.example) to `.env` next to the script (it's git-ignored) and adjust it, or set the same

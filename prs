@@ -441,6 +441,9 @@ def fmt_change(e, urls=None):
     return link(f.get("link") or urls.get(e["id"]), line) if urls is not None else line
 
 
+NOTIFIER = os.path.expanduser("~/Applications/prs-notifier.app/Contents/MacOS/terminal-notifier")
+
+
 def notify(changes):
     """Desktop notification for a sync that changed something: macOS or Linux (notify-send), else nothing."""
     if not changes:
@@ -448,14 +451,16 @@ def notify(changes):
     # ponytail: osascript can't set the icon (always the sending app's), so the confetti goes in the title
     title = f"🎉 prs: {len(changes)} change" + ("s" if len(changes) > 1 else "")
     body = "\n".join(" ".join(fmt_change(e).split()) for e in sorted(changes, key=when, reverse=True))
-    if sys.platform == "darwin":  # argv, not string-built AppleScript: titles may hold quotes
+    if os.path.exists(NOTIFIER):  # built by ./make-notifier: same, with a confetti icon
+        cmd = [NOTIFIER, "-title", title, "-message", body]
+    elif sys.platform == "darwin":  # argv, not string-built AppleScript: titles may hold quotes
         cmd = ["osascript", "-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
                "-e", "end run", title, body]
     elif shutil.which("notify-send"):
         cmd = ["notify-send", title, body]
     else:
         return
-    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # never block the sync (e.g. a permission prompt)
 
 
 CHANGE_COLS = f"{'WHEN':>7}  {'PR':<26} {'TYPE':<11}  {'BY':<14} NEXT"  # header for fmt_change lines

@@ -1,0 +1,44 @@
+#!/bin/sh
+# Builds ~/Applications/prs-notifier.app: a copy of Homebrew's terminal-notifier with a 🎉 icon.
+# macOS takes a notification's icon from the app that sends it, so a custom icon needs its own app
+# (terminal-notifier's README, "Custom icons"). prs uses it when present, else osascript.
+# Needs: brew install terminal-notifier. Re-run after upgrading terminal-notifier.
+set -e
+src="$(brew --prefix terminal-notifier)/terminal-notifier.app"
+app="$HOME/Applications/prs-notifier.app"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# render the emoji to a 1024px PNG (generated locally: the emoji font is Apple's, not ours to ship)
+cat > "$tmp/icon.js" <<'EOF'
+ObjC.import('AppKit')
+function run(argv) {
+  const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
+    null, 1024, 1024, 8, 4, true, false, $.NSDeviceRGBColorSpace, 0, 0)
+  $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep))
+  const attrs = $.NSDictionary.dictionaryWithObjectForKey($.NSFont.systemFontOfSize(760), $.NSFontAttributeName)
+  const s = $('🎉')
+  const b = s.sizeWithAttributes(attrs)
+  s.drawAtPointWithAttributes($.NSMakePoint((1024 - b.width) / 2, (1024 - b.height) / 2), attrs)
+  $.NSGraphicsContext.currentContext.flushGraphics
+  rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({})).writeToFileAtomically(argv[0], true)
+}
+EOF
+osascript -l JavaScript "$tmp/icon.js" "$tmp/icon.png" >/dev/null  # AppKit via JXA: no compiler needed
+
+mkdir "$tmp/icon.iconset"
+for n in 16 32 128 256 512; do
+  sips -z $n $n "$tmp/icon.png" --out "$tmp/icon.iconset/icon_${n}x${n}.png" >/dev/null
+  sips -z $((n * 2)) $((n * 2)) "$tmp/icon.png" --out "$tmp/icon.iconset/icon_${n}x${n}@2x.png" >/dev/null
+done
+
+rm -rf "$app"
+mkdir -p "$HOME/Applications"
+cp -R "$src" "$app"
+chmod -R u+w "$app"
+iconutil -c icns "$tmp/icon.iconset" -o "$app/Contents/Resources/Terminal.icns"
+# its own bundle id is what gives it its own icon (and its own entry in System Settings → Notifications)
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier local.prs-notifier" -c "Set :CFBundleName prs" "$app/Contents/Info.plist"
+codesign --force --deep --sign - "$app" 2>/dev/null
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
+echo "built $app"
