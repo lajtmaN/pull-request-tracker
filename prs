@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""prs — tracks my open PRs (authored + review-requested) and whose move it is.
+"""prs — tracks my open PRs (authored + review-requested) and whose move it is, on GitHub and/or GitLab.
 
   prs               live board, re-syncs every PRS_INTERVAL s (default 60); one-shot when piped
   prs    once       print the board, exit; syncs first only if the last sync is > PRS_MAX_AGE min
@@ -33,6 +33,12 @@ def load_env(path):
 load_env(os.path.join(HERE, ".env"))
 ORGS = [o for o in os.environ.get("PRS_ORGS", "").split(",") if o]  # empty: every org you can see
 TEAMS = os.environ.get("PRS_TEAM_REVIEWS", "1") != "0"  # 0: hide PRs that only involve me via a team review request
+NAMES = {"github": "GitHub", "gitlab": "GitLab"}
+ORIGINS = [o.strip().lower() for o in os.environ.get("PRS_ORIGINS", "github").split(",") if o.strip()]
+if not ORIGINS or set(ORIGINS) - set(NAMES):
+    sys.exit(f"PRS_ORIGINS={os.environ.get('PRS_ORIGINS')}: use github, gitlab or github,gitlab")
+SHOW_ORIGIN = os.environ.get("PRS_SHOW_ORIGIN", "").lower()  # live view, o: show only this origin ("" = all)
+SHOW_ORIGIN = SHOW_ORIGIN if SHOW_ORIGIN in ORIGINS else ""
 
 PR_FIELDS = """
 fragment F on PullRequest {
@@ -57,17 +63,19 @@ fragment F on PullRequest {
 
 
 class SyncError(Exception):
-    """A failed GitHub call, with a short human message (rate limits named as such)."""
+    """A failed GitHub/GitLab call, with a short human message (rate limits named as such)."""
 
 
 GATEWAY = re.compile(r"<title>\s*(50[234][^<]*)</title>|HTTP (50[234])")
 
 
-def sync_error(stderr):
+def sync_error(stderr, host="GitHub"):
     err = (stderr or "").strip().splitlines()[-1:] or ["unknown error"]
     m = GATEWAY.search(stderr or "")
     if m:  # GitHub sends an HTML error page when a heavy query times out on its side
-        return SyncError(f"GitHub {(m.group(1) or m.group(2)).strip()} (its servers timed out; usually passes on the next try)")
+        return SyncError(f"{host} {(m.group(1) or m.group(2)).strip()} (its servers timed out; usually passes on the next try)")
+    if host == "GitLab":
+        return SyncError("GitLab: " + err[0].removeprefix("glab: ")[:100])
     if "rate limit" not in stderr.lower():
         return SyncError(err[0].removeprefix("gh: ")[:100])
     try:  # the hourly quota; when it isn't spent, GitHub's short secondary limit is what refused us
@@ -79,18 +87,27 @@ def sync_error(stderr):
         return SyncError("GitHub rate limit")
 
 
-def gql(query, **vars):
-    args = ["gh", "api", "graphql", "-f", f"query={query}"]
-    for k, v in vars.items():
-        args += [x for i in v for x in ("-f", f"{k}[]={i}")] if isinstance(v, list) else ["-f", f"{k}={v}"]
-    for attempt in range(3):  # a heavy search can hit a GitHub-side 502/504; it usually passes on a retry
-        r = subprocess.run(args, capture_output=True, text=True)
+def api(args, host="GitHub"):
+    for attempt in range(3):  # a heavy search can hit a 502/504 on their side; it usually passes on a retry
+        r = subprocess.run(args, capture_output=True, text=True, cwd=HERE)  # cwd: glab takes its host from a repo
         if not r.returncode or not GATEWAY.search(r.stderr + r.stdout) or attempt == 2:
             break
         time.sleep(2 * (attempt + 1))
     if r.returncode:
-        raise sync_error(r.stderr + r.stdout)
+        raise sync_error(r.stderr + r.stdout, host)
     return json.loads(r.stdout)["data"]
+
+
+def gql(query, **vars):
+    args = ["gh", "api", "graphql", "-f", f"query={query}"]
+    for k, v in vars.items():
+        args += [x for i in v for x in ("-f", f"{k}[]={i}")] if isinstance(v, list) else ["-f", f"{k}={v}"]
+    return api(args)
+
+
+def glql(query):
+    """GitLab GraphQL through glab (its default host, `glab config set host` to change it)."""
+    return api(["glab", "api", "graphql", "-f", f"query={query}"], "GitLab")
 
 
 def now():
@@ -146,7 +163,7 @@ def status(pr, me):
             return "A", "ME", CONFLICT_WHY
         if checks in ("FAILURE", "ERROR"):
             return "A", "ME", CI_WHY
-        verdicts = {e[1]: e[3] for e in ev if e[1] != me and e[3] in ("APPROVED", "CHANGES_REQUESTED")}
+        verdicts = {e[1]: e[3] for e in ev if e[1] != me and e[3] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")}
         approvers = [who for who, v in verdicts.items() if v == "APPROVED"]
         if pr["reviewDecision"] == "APPROVED" or (  # repos without required reviews have no decision
                 pr["reviewDecision"] is None and approvers and "CHANGES_REQUESTED" not in verdicts.values()):
@@ -230,6 +247,103 @@ def fetch(me):
     return live, set(live) - personal  # second: PRs that involve me only via a team request
 
 
+def gh_fetch():
+    me = os.environ.get("PRS_ME") or gql("{viewer{login}}")["viewer"]["login"]
+    return (me, *fetch(me))
+
+
+def gh_gone(ids):
+    q = """query($ids:[ID!]!){nodes(ids:$ids){...on PullRequest{state mergedBy{login}
+           timelineItems(last:1,itemTypes:[CLOSED_EVENT]){nodes{...on ClosedEvent{actor{login}}}}}}}"""
+    return gql(q, ids=ids)["nodes"]
+
+
+GL_FIELDS = """
+fragment G on MergeRequest {
+  id iid title webUrl updatedAt draft conflicts mergeStatusEnum detailedMergeStatus
+  approvalsLeft resolvableDiscussionsCount resolvedDiscussionsCount
+  project { fullPath } author { username bot human }
+  approvedBy { nodes { username bot human } }
+  reviewers { nodes { username bot human mergeRequestInteraction { reviewState } } }
+  headPipeline { status }
+  notes(last: 60) { nodes { url createdAt system body systemNoteMetadata { action } author { username bot human } } }
+}"""
+GL_CI = {"SUCCESS": "SUCCESS", "SKIPPED": "SUCCESS", "MANUAL": "SUCCESS", "FAILED": "FAILURE", "CANCELED": "FAILURE"}
+GL_REVIEW = {"approved": "APPROVED", "unapproved": "DISMISSED", "requested_changes": "CHANGES_REQUESTED"}
+
+
+def gl_user(u):
+    return {"__typename": "User" if u and u["human"] and not u["bot"] else "Bot", "login": (u or {}).get("username")}
+
+
+def gl_pr(m):
+    """A GitLab MR in the shape of a GitHub search node, so status() and the rest serve both."""
+    author, tl = m["author"]["username"], []
+    for n in m["notes"]["nodes"]:
+        who, t, action = gl_user(n["author"]), n["createdAt"], (n["systemNoteMetadata"] or {}).get("action")
+        review = {"__typename": "PullRequestReview", "url": n["url"], "submittedAt": t, "author": who}
+        if not n["system"]:  # the author's notes are replies; anyone else's are review comments
+            tl.append({"__typename": "IssueComment", "url": n["url"], "createdAt": t, "author": who}
+                      if who["login"] == author else {**review, "state": "COMMENTED"})
+        elif action in GL_REVIEW:
+            tl.append({**review, "state": GL_REVIEW[action]})
+        elif action == "commit":  # "added 2 commits", by whoever pushed them
+            tl.append({"__typename": "HeadRefForcePushedEvent", "createdAt": t, "actor": who})
+        elif action == "reviewer":
+            tl.append({"__typename": "ReviewRequestedEvent", "createdAt": t, "actor": who})
+        elif "as **ready**" in n["body"]:
+            tl.append({"__typename": "ReadyForReviewEvent", "createdAt": t, "actor": who})
+    reviewers = [r for r in m["reviewers"]["nodes"] if not is_bot(gl_user(r))]
+    states = {r["username"]: (r["mergeRequestInteraction"] or {}).get("reviewState") for r in reviewers}
+    approved = (any(not is_bot(gl_user(u)) for u in m["approvedBy"]["nodes"]) and not m["approvalsLeft"]
+                and "REQUESTED_CHANGES" not in states.values())
+    open_threads = (m["resolvableDiscussionsCount"] or 0) - (m["resolvedDiscussionsCount"] or 0)
+    ci = GL_CI.get(m["headPipeline"]["status"], "PENDING") if m["headPipeline"] else None
+    return {
+        "id": m["id"], "number": m["iid"], "title": m["title"], "url": m["webUrl"], "updatedAt": m["updatedAt"],
+        "isDraft": m["draft"], "repository": {"nameWithOwner": m["project"]["fullPath"]},
+        "author": gl_user(m["author"]), "origin": "gitlab",
+        # stale-but-set conflicts stay; while GitLab rechecks, UNKNOWN keeps an earlier conflict (no flip-flop)
+        "mergeable": "CONFLICTING" if m["conflicts"] else
+                     "UNKNOWN" if m["mergeStatusEnum"] in ("UNCHECKED", "CHECKING") else "MERGEABLE",
+        "mergeStateStatus": "BLOCKED" if m["detailedMergeStatus"] == "DISCUSSIONS_NOT_RESOLVED" else None,
+        "reviewThreads": {"nodes": [{"isResolved": False}] * max(open_threads, 0)},
+        "reviewDecision": "APPROVED" if approved else "REVIEW_REQUIRED",  # never None: GitLab says when it's enough
+        "reviewRequests": {"nodes": [{"requestedReviewer": {"__typename": "User", "login": who}}
+                                     for who, st in states.items() if st in ("UNREVIEWED", "REVIEW_STARTED", "UNAPPROVED")]},
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": ci and {"state": ci}}}]},
+        "closingIssuesReferences": {"totalCount": 0, "nodes": []},  # ponytail: GitLab GraphQL has no MR->issue link
+        "timelineItems": {"nodes": tl},
+    }
+
+
+def gl_fetch():
+    q = ("{currentUser{username authoredMergeRequests(state:opened,first:100){nodes{id}} "
+         "reviewRequestedMergeRequests(state:opened,first:100){nodes{id}}}}")
+    u = glql(q)["currentUser"]
+    if not u:
+        raise SyncError("GitLab: not logged in (glab auth login)")
+    ids = {n["id"] for k in ("authoredMergeRequests", "reviewRequestedMergeRequests") for n in u[k]["nodes"]}
+    # one MR per query: each costs ~55 of GitLab's 250 complexity points per query
+    with ThreadPoolExecutor(8) as pool:
+        mrs = pool.map(lambda i: glql(f"{{mergeRequest(id:{json.dumps(i)}){{...G}}}}" + GL_FIELDS)["mergeRequest"], ids)
+        live = {m["id"]: gl_pr(m) for m in mrs if m}
+    return u["username"], live, set()  # GitLab has no team review requests
+
+
+def gl_gone(ids):
+    """GitHub gone-node shape. ponytail: GitLab keeps who closed an MR out of GraphQL, so closed is by '—'."""
+    out = []
+    for pid in ids:
+        m = glql(f"{{mergeRequest(id:{json.dumps(pid)}){{state mergeUser{{username}}}}}}")["mergeRequest"]
+        out.append(m and {"state": {"opened": "OPEN", "locked": "OPEN"}.get(m["state"], m["state"].upper()),
+                          "mergedBy": m["mergeUser"] and {"login": m["mergeUser"]["username"]}})
+    return out
+
+
+FETCH, GONE = {"github": gh_fetch, "gitlab": gl_fetch}, {"github": gh_gone, "gitlab": gl_gone}
+
+
 WORDING = 3  # bump when status texts change; the next sync logs the rewording as hidden 'reworded' lines
 
 
@@ -244,15 +358,21 @@ def visible(e):
     return e["ev"] != "sync" and e["f"].get("type") not in ("reworded", "backfill", "CI started")  # pushes start CI
 
 
+def shown(f):
+    """The board's filters on a PR's last logged fields: team requests (t), origins (PRS_ORIGINS, o)."""
+    origin = f.get("origin", "github")  # logged before GitLab support
+    return (TEAMS or not f.get("team")) and origin in ORIGINS and SHOW_ORIGIN in ("", origin)
+
+
 def hidden_ids():
-    """PRs to hide while team requests are toggled off: their last logged 'team' flag is set (gone PRs too)."""
-    team = {}
-    if not TEAMS and os.path.exists(LOG):
+    """PRs the filters hide, judged by their last logged 'team' and 'origin' (gone PRs too)."""
+    last = {}
+    if os.path.exists(LOG):
         for line in open(LOG):
-            e = json.loads(line)
-            if "team" in e.get("f", {}):
-                team[e["id"]] = e["f"]["team"]
-    return {pid for pid, t in team.items() if t}
+            if '"team"' in line or '"origin"' in line:  # skip parsing the rest of a long log
+                e = json.loads(line)
+                last.setdefault(e["id"], {}).update({k: e["f"][k] for k in ("team", "origin") if k in e["f"]})
+    return {pid for pid, f in last.items() if not shown(f)}
 
 
 def replay():
@@ -278,62 +398,74 @@ def last_error():
 
 
 def sync():
-    try:
-        me = os.environ.get("PRS_ME") or gql("{viewer{login}}")["viewer"]["login"]
-        live, team = fetch(me)
-    except SyncError as ex:
-        open(ERR, "w").write(f"{now()} {ex}\n")
-        raise
-    if os.path.exists(ERR):
+    """Fetch every origin; log what the ones that answered changed. One failing origin leaves the others'
+    PRs syncing: its error goes to sync-error.txt, and only when all fail does this raise."""
+    def one(origin):
+        try:
+            return FETCH[origin]()
+        except SyncError as ex:
+            return ex
+    with ThreadPoolExecutor() as pool:
+        got = dict(zip(ORIGINS, pool.map(one, ORIGINS)))
+    ok = {o: v for o, v in got.items() if not isinstance(v, SyncError)}
+    errs = "; ".join(str(v) for v in got.values() if isinstance(v, SyncError))
+    if errs:
+        open(ERR, "w").write(f"{now()} {errs}\n")
+    elif os.path.exists(ERR):
         os.remove(ERR)
+    if not ok:
+        raise SyncError(errs)
     with LOG_LOCK, open(LOG, "a") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)  # live view, /prs and the monitor may sync at the same time
-        out = diff_live(me, live, team)
+        out = diff_live(ok)
         fh.writelines(json.dumps(e) + "\n" for e in out)
     return out[:-1]
 
 
-def diff_live(me, live, team=()):
-    """Log events that turn the replayed board into the live one. Caller holds the log lock."""
+def diff_live(synced):
+    """Log events that turn the replayed board into the live one. Caller holds the log lock.
+    synced: origin -> (my login there, {id: PR node}, ids that involve me only via a team request)."""
     board, _ = replay()
     reword = last_wording() != WORDING
     ts, out = now(), []
-    for pid, pr in live.items():
-        role, wait, why = status(pr, me)
-        ev = events(pr)
-        snap = {"title": pr["title"], "url": pr["url"], "role": role, "wait": wait, "why": why,
-                "at": ev[-1][0] if ev else pr["updatedAt"],  # last human activity
-                "issue": linked_issue(pr), "author": pr["author"]["login"], "ci": ci_state(pr), "team": pid in team,
-                "stage": stage(pr, me, why), "draft": pr["isDraft"]}
-        old = board.get(pid, {})
-        if pr["mergeable"] == "UNKNOWN" and old.get("why") == CONFLICT_WHY:  # GitHub still recomputing: no flip
-            snap["wait"], snap["why"] = old["wait"], old["why"]
-        diff = {k: v for k, v in snap.items() if old.get(k) != v}
-        if "at" in diff and ev[-1:] and ev[-1][2] in ("review", "comment"):
-            diff["link"] = ev[-1][4]  # the review/comment that caused this change
-        if diff:
-            known = pid in board
-            silent = {k for k in diff if k not in old} | ({"why"} if reword else set())
-            if known and set(diff) <= silent:  # a prs upgrade reworded texts or added fields: log quietly
-                diff["type"] = "reworded" if "why" in diff else "backfill"
-            else:
-                diff["type"] = change_type(known, diff, ev, snap, old)
-                diff["by"] = change_by(known, diff, ev, snap, old, pr["author"]["login"], me)
-            diff.setdefault("wait", wait)  # every line carries the resulting state
-            diff.setdefault("why", why)
-            out.append({"ts": ts, "ev": "set", "id": pid,
-                        "key": f"{pr['repository']['nameWithOwner'].split('/')[1]}#{pr['number']}", "f": diff})
-    gone = [pid for pid in board if pid not in live]
-    if gone:  # learn why it left: merged / closed / no longer involves me
-        q = """query($ids:[ID!]!){nodes(ids:$ids){...on PullRequest{state mergedBy{login}
-               timelineItems(last:1,itemTypes:[CLOSED_EVENT]){nodes{...on ClosedEvent{actor{login}}}}}}}"""
-        for pid, n in zip(gone, gql(q, ids=gone)["nodes"]):
+    for origin, (me, live, team) in synced.items():
+        for pid, pr in live.items():
+            role, wait, why = status(pr, me)
+            ev = events(pr)
+            snap = {"title": pr["title"], "url": pr["url"], "role": role, "wait": wait, "why": why,
+                    "at": ev[-1][0] if ev else pr["updatedAt"],  # last human activity
+                    "issue": linked_issue(pr), "author": pr["author"]["login"], "ci": ci_state(pr), "team": pid in team,
+                    "stage": stage(pr, me, why), "draft": pr["isDraft"], "origin": origin}
+            old = board.get(pid, {})
+            if pr["mergeable"] == "UNKNOWN" and old.get("why") == CONFLICT_WHY:  # still recomputing: no flip
+                snap["wait"], snap["why"] = old["wait"], old["why"]
+            diff = {k: v for k, v in snap.items() if old.get(k) != v}
+            if "at" in diff and ev[-1:] and ev[-1][2] in ("review", "comment"):
+                diff["link"] = ev[-1][4]  # the review/comment that caused this change
+            if diff:
+                known = pid in board
+                silent = {k for k in diff if k not in old} | ({"why"} if reword else set())
+                if known and set(diff) <= silent:  # a prs upgrade reworded texts or added fields: log quietly
+                    diff["type"] = "reworded" if "why" in diff else "backfill"
+                else:
+                    diff["type"] = change_type(known, diff, ev, snap, old)
+                    diff["by"] = change_by(known, diff, ev, snap, old, pr["author"]["login"], me)
+                diff.setdefault("wait", wait)  # every line carries the resulting state
+                diff.setdefault("why", why)
+                repo = pr["repository"]["nameWithOwner"].rsplit("/", 1)[1]  # GitLab: group/subgroup/project
+                out.append({"ts": ts, "ev": "set", "id": pid, "f": diff,
+                            "key": f"{repo}{'!' if origin == 'gitlab' else '#'}{pr['number']}"})
+    for origin, (me, live, _) in synced.items():  # an origin that failed to sync loses none of its PRs
+        gone = [pid for pid, r in board.items() if r.get("origin", "github") == origin and pid not in live]
+        if not gone:
+            continue
+        for pid, n in zip(gone, GONE[origin](gone)):  # learn why it left: merged / closed / no longer involves me
             n = n or {"state": "DELETED"}
             closer = (n.get("mergedBy") or ((n.get("timelineItems") or {}).get("nodes") or [{}])[-1].get("actor") or {}).get("login")
             out.append({"ts": ts, "ev": "gone", "id": pid, "key": board[pid]["key"],
                         "f": {"why": n["state"].lower() if n["state"] != "OPEN" else "untracked",
                               "by": ("me" if closer == me else closer) if n["state"] != "OPEN" and closer else "—"}})
-    out.append({"ts": ts, "ev": "sync", "n": len(live), "wording": WORDING})
+    out.append({"ts": ts, "ev": "sync", "n": sum(len(v[1]) for v in synced.values()), "wording": WORDING})
     return out
 
 
@@ -472,9 +604,10 @@ def person_color(who):
 def show(live=False):
     """live: rows are links and title + issue share the terminal width; else fixed widths (stable format)."""
     board, last = replay()
-    free = shutil.get_terminal_size().columns - 84  # 82 before the title, 2 between title and issue
+    multi = len(ORIGINS) > 1  # an ORIGIN column after PR
+    free = shutil.get_terminal_size().columns - 84 - 7 * multi  # 82 before the title, 2 between title and issue
     tw, iw = (max(20, free * 3 // 5), max(20, free - max(20, free * 3 // 5))) if live else (50, 35)  # title gets more
-    rows = sorted((r for r in board.values() if TEAMS or not r.get("team")), key=lambda r: r["at"], reverse=True)
+    rows = sorted((r for r in board.values() if shown(r)), key=lambda r: r["at"], reverse=True)
     me = [r for r in rows if r["wait"] == "ME"]
     them = [r for r in rows if r["wait"] == "THEM"]
     # distinct colors per issue; sorted keys keep them stable while the set of issues is unchanged
@@ -484,7 +617,7 @@ def show(live=False):
         if grp is them:
             print()
         print(paint(f"{f'{label} ({len(grp)})':<28}", color, live) +  # at the left edge; rows are indented by 2
-              dim(f" {'WHOSE PR':<13} {'AGE':>3}  {'STATUS':<32}  {'TITLE':<{tw}}  ISSUE", live))
+              dim(f"{' ORIGIN' * multi} {'WHOSE PR':<13} {'AGE':>3}  {'STATUS':<32}  {'TITLE':<{tw}}  ISSUE", live))
         for r in grp or [None]:
             if not r:
                 print("  —")
@@ -495,7 +628,8 @@ def show(live=False):
             ago = paint(f"{age(r['at']):>3}", age_color(r["at"]), live)
             why = r["why"] if len(r["why"]) <= 32 else r["why"][:31] + "…"
             why = paint(f"{why:<32}", "1" if r["wait"] == "ME" else "", live)
-            row = f"{short(r['key']):<26} {whose} {ago}  {why}  {title:<{tw}}"
+            origin = f" {r.get('origin', 'github'):<6}" * multi
+            row = f"{short(r['key']):<26}{origin} {whose} {ago}  {why}  {title:<{tw}}"
             issue = r.get("issue")
             itext = paint(issue_text(issue, iw), issue_color[issue["key"]] if issue else "2", live)
             print(f"  {link(r['url'], row)}  {link((issue or {}).get('url'), itext)}" if live
@@ -599,26 +733,86 @@ def test():
     assert issue_text({**iss, "more": 1}, 60).endswith("toggle (+1)")
     assert change_type(True, {"issue": 1}, [], {**snap, "issue": iss}, {}) == "linked"
     checks += 4
-    global LOG, TEAMS
-    saved = LOG, TEAMS
+    # GitLab MRs become GitHub-shaped nodes; the status rules then read them the same way
+    user = lambda who, bot=False: {"username": who, "bot": bot, "human": not bot}
+    note = lambda t, who, action=None, body="", bot=False: {"url": f"n{t}", "createdAt": t, "system": action is not None,
+        "body": body, "systemNoteMetadata": action and {"action": action}, "author": user(who, bot)}
+    def mr(author="me", notes=(), reviewers=(), approved_by=(), left=0, pipeline="SUCCESS", **kw):
+        return {"id": "gid://gitlab/MergeRequest/1", "iid": "7", "title": "t", "webUrl": "u", "updatedAt": "0",
+                "draft": False, "conflicts": False, "mergeStatusEnum": "CAN_BE_MERGED", "detailedMergeStatus": "MERGEABLE",
+                "approvalsLeft": left, "resolvableDiscussionsCount": 0, "resolvedDiscussionsCount": 0,
+                "project": {"fullPath": "grp/sub/web"}, "author": user(author),
+                "approvedBy": {"nodes": [user(u) for u in approved_by]},
+                "reviewers": {"nodes": [{**user(u, u.endswith("bot")), "mergeRequestInteraction": {"reviewState": st}}
+                                        for u, st in reviewers]},
+                "headPipeline": pipeline and {"status": pipeline}, "notes": {"nodes": list(notes)}, **kw}
+    gl_cases = [
+        (mr(reviewers=[("x", "UNREVIEWED"), ("duo-bot", "UNREVIEWED")], notes=[note("1", "me", "commit")]),
+         ("A", "THEM", "x to review")),
+        (mr(reviewers=[("x", "APPROVED")], approved_by=["x"], notes=[note("1", "me", "commit"), note("2", "x", "approved")]),
+         ("A", "ME", "merge (approved by x)")),
+        (mr(reviewers=[("x", "UNAPPROVED")], notes=[note("2", "x", "approved"), note("3", "x", "unapproved")]),
+         ("A", "ME", "reply to x")),  # x withdrew the approval: find out why
+        (mr(reviewers=[("x", "REQUESTED_CHANGES")], notes=[note("2", "x", "requested_changes")]),
+         ("A", "ME", "address changes from x")),
+        (mr(reviewers=[("x", "REVIEWED")], notes=[note("2", "x")]), ("A", "ME", "reply to x")),
+        (mr(reviewers=[("x", "REVIEWED")], notes=[note("2", "x"), note("3", "me")]), ("A", "THEM", "x to re-review")),
+        (mr(pipeline="FAILED"), ("A", "ME", "fix failing CI")),
+        (mr(conflicts=True), ("A", "ME", "resolve conflict")),
+        (mr(reviewers=[("x", "APPROVED")], approved_by=["x"], notes=[note("2", "x", "approved")],
+            detailedMergeStatus="DISCUSSIONS_NOT_RESOLVED", resolvableDiscussionsCount=3, resolvedDiscussionsCount=1),
+         ("A", "ME", "merge (approved by x; 2 open threads)")),
+        (mr(approved_by=["x"], left=1, notes=[note("2", "x", "approved")]), ("A", "ME", "reply to x")),
+        (mr("bob", reviewers=[("me", "UNREVIEWED")], notes=[note("1", "bob", "reviewer", "requested review from @me")]),
+         ("R", "ME", "review (asked by bob)")),
+        (mr("bob", reviewers=[("me", "REVIEWED")], notes=[note("2", "me"), note("3", "bob", "commit")]),
+         ("R", "ME", "re-review (bob pushed)")),
+        (mr("bob", reviewers=[("me", "APPROVED")], approved_by=["me"], notes=[note("2", "me", "approved")]),
+         ("R", "THEM", "bob to merge (you approved)")),
+        (mr("bob", notes=[note("1", "bob", "title", "marked this merge request as **ready**")]),
+         ("R", "THEM", "bob to act (not your review)")),
+    ]
+    for i, (m, want) in enumerate(gl_cases):
+        got = status(gl_pr(m), me)
+        assert got == want, f"gitlab case {i}: {got} != {want}"
+    assert [e[2] for e in events(gl_pr(gl_cases[-1][0]))] == ["ready"]
+    assert ci_state(gl_pr(mr(pipeline=None))) is None and ci_state(gl_pr(mr(pipeline="RUNNING"))) == "PENDING"
+    assert str(sync_error("glab: 401 Unauthorized", "GitLab")) == "GitLab: 401 Unauthorized"
+    checks += 3
+    global LOG, TEAMS, ORIGINS, SHOW_ORIGIN
+    saved = LOG, TEAMS, ORIGINS, SHOW_ORIGIN
     try:
         LOG = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"prs-test-{os.getpid()}.jsonl")
         p = {**pr("bob", reqs=["team-x"]), "title": "t", "url": "u", "updatedAt": now(), "number": 1,
              "repository": {"nameWithOwner": "o/r"}, "closingIssuesReferences": {"totalCount": 0, "nodes": []}}
+        g = {**gl_pr(mr("bob", reviewers=[("me", "UNREVIEWED")])), "updatedAt": now()}
         with open(LOG, "w") as fh:
-            fh.writelines(json.dumps(e) + "\n" for e in diff_live(me, {"a": p, "b": p}, {"a"}))
+            fh.writelines(json.dumps(e) + "\n" for e in diff_live({"github": (me, {"a": p, "b": p}, {"a"}),
+                                                                   "gitlab": ("me", {g["id"]: g}, set())}))
+        def board():
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                show()
+            return out.getvalue()
+        ORIGINS = ["github", "gitlab"]
+        assert "web!7" in board() and " gitlab " in board() and "ORIGIN" in board(), board()
         TEAMS = False
         assert hidden_ids() == {"a"}
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            show()
-        assert out.getvalue().count("r#1") == 1, out.getvalue()
-        TEAMS = True
-        assert hidden_ids() == set()
-        checks += 2
+        assert board().count("r#1") == 1, board()
+        TEAMS, SHOW_ORIGIN = True, "gitlab"
+        assert hidden_ids() == {"a", "b"} and "r#1" not in board() and "web!7" in board()
+        ORIGINS, SHOW_ORIGIN = ["github"], ""
+        assert hidden_ids() == {g["id"]} and "web!7" not in board() and "ORIGIN" not in board()
+        asked = []  # gitlab failed to sync: its PRs stay; only github's vanished one is looked up
+        GONE["github"] = lambda ids: asked.extend(ids) or [{"state": "MERGED", "mergedBy": {"login": "bob"}}]
+        with open(LOG, "a") as fh:
+            fh.writelines(json.dumps(e) + "\n" for e in diff_live({"github": (me, {"a": p}, {"a"})}))
+        assert asked == ["b"] and set(replay()[0]) == {"a", g["id"]}, (asked, replay()[0])
+        checks += 6
     finally:
         os.remove(LOG)
-        LOG, TEAMS = saved
-    print(f"ok {len(cases)} status cases + {checks} helper checks")
+        LOG, TEAMS, ORIGINS, SHOW_ORIGIN = saved
+        GONE["github"] = gh_gone
+    print(f"ok {len(cases)} status cases + {len(gl_cases)} GitLab cases + {checks} helper checks")
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "board"
@@ -637,6 +831,8 @@ if __name__ == "__main__":
         for e in changes:
             if visible(e) and e["id"] not in hide:
                 print(fmt_change(e))
+        if last_error():  # one origin failed, the others synced
+            sys.exit(f"SyncError: {last_error().split(' ', 1)[1]}")
     elif cmd == "once" or not sys.stdout.isatty():  # piped / /prs skill: one shot
         # reuse the last sync by anyone (e.g. a live view) unless it is older than PRS_MAX_AGE minutes
         _, last = replay()
@@ -661,7 +857,9 @@ if __name__ == "__main__":
                 for e in sorted(changes[-10:], key=when, reverse=True):  # last 10, newest first
                     print("  " + fmt_change(e, urls))
                 teams = paint("on", "1;32") if TEAMS else paint("off (only requests to you)", "1;33")  # green / yellow
-                print(f"\n{synced_text(replay()[1], live=True)} · {status}, Enter to sync now · team requests: {teams}, t to toggle · Ctrl-C to quit")
+                origins = (f" · showing: {paint(NAMES[SHOW_ORIGIN] + ' only', '1;33') if SHOW_ORIGIN else paint('all', '1;32')}, o to switch"
+                           if len(ORIGINS) > 1 else "")
+                print(f"\n{synced_text(replay()[1], live=True)} · {status}, Enter to sync now · team requests: {teams}, t to toggle{origins} · Ctrl-C to quit")
             # overwrite in place: home, each line cleared to its end, then clear below (no scrollback growth)
             screen = buf.getvalue().rstrip("\n")  # no newline after the footer: it would leave an empty last line
             sys.stdout.write("\033[H" + screen.replace("\n", "\033[K\n") + "\033[K\033[J")
@@ -703,7 +901,7 @@ if __name__ == "__main__":
                     worker, busy = threading.Thread(target=bg_sync, daemon=True), True
                     worker.start()
                 wait_s = int(state["next"] - time.time())
-                render("syncing with GitHub…" if busy else f"retry in {wait_s}s" if state["err"]
+                render(f"syncing with {' and '.join(NAMES[o] for o in ORIGINS)}…" if busy else f"retry in {wait_s}s" if state["err"]
                        else f"next sync in {wait_s}s (every {interval}s)")
                 # redraw from the log every 5s so the ages tick, or at once on a keypress, resize or finished sync
                 ready = select.select([sys.stdin, wake_r] if keys else [wake_r], [], [], 5)[0]
@@ -716,6 +914,10 @@ if __name__ == "__main__":
                     elif key in (b"t", b"T"):  # display filter only: no re-sync
                         TEAMS = not TEAMS
                         os.environ["PRS_TEAM_REVIEWS"] = "1" if TEAMS else "0"  # survives a restart on edit
+                    elif key in (b"o", b"O") and len(ORIGINS) > 1:  # all -> each origin -> all
+                        cycle = ["", *ORIGINS]
+                        SHOW_ORIGIN = cycle[(cycle.index(SHOW_ORIGIN) + 1) % len(cycle)]
+                        os.environ["PRS_SHOW_ORIGIN"] = SHOW_ORIGIN
         except KeyboardInterrupt:
             pass
         finally:  # back to the normal screen, exactly as it was before prs started
