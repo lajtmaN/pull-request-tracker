@@ -260,20 +260,20 @@ def gh_gone(ids):
 
 GL_FIELDS = """
 fragment G on MergeRequest {
-  id iid title webUrl createdAt draft conflicts mergeStatusEnum detailedMergeStatus
+  id iid title webUrl createdAt draft conflicts detailedMergeStatus
   approvalsLeft resolvableDiscussionsCount resolvedDiscussionsCount
-  project { fullPath } author { username bot human }
-  approvedBy { nodes { username bot human } }
-  reviewers { nodes { username bot human mergeRequestInteraction { reviewState } } }
+  project { fullPath } author { username human }
+  approvedBy { nodes { username human } }
+  reviewers { nodes { username human mergeRequestInteraction { reviewState } } }
   headPipeline { status }
-  notes(last: 60) { nodes { url createdAt system body systemNoteMetadata { action } author { username bot human } } }
+  notes(last: 60) { nodes { url createdAt system body systemNoteMetadata { action } author { username human } } }
 }"""
 GL_CI = {"SUCCESS": "SUCCESS", "SKIPPED": "SUCCESS", "MANUAL": "SUCCESS", "FAILED": "FAILURE", "CANCELED": "FAILURE"}
 GL_REVIEW = {"approved": "APPROVED", "unapproved": "DISMISSED", "requested_changes": "CHANGES_REQUESTED"}
 
 
 def gl_user(u):
-    return {"__typename": "User" if u and u["human"] and not u["bot"] else "Bot", "login": (u or {}).get("username")}
+    return {"__typename": "User" if u and u["human"] else "Bot", "login": (u or {}).get("username")}  # bots aren't human
 
 
 def gl_pr(m):
@@ -305,10 +305,10 @@ def gl_pr(m):
         # and every move would log a "changed" line (GitHub always has its commits in the timeline)
         "updatedAt": m["createdAt"],
         "isDraft": m["draft"], "repository": {"nameWithOwner": m["project"]["fullPath"]},
-        "author": gl_user(m["author"]), "origin": "gitlab",
+        "author": gl_user(m["author"]),
         # stale-but-set conflicts stay; while GitLab rechecks, UNKNOWN keeps an earlier conflict (no flip-flop)
         "mergeable": "CONFLICTING" if m["conflicts"] else
-                     "UNKNOWN" if m["mergeStatusEnum"] in ("UNCHECKED", "CHECKING") else "MERGEABLE",
+                     "UNKNOWN" if m["detailedMergeStatus"] in ("UNCHECKED", "CHECKING", "PREPARING") else "MERGEABLE",
         "mergeStateStatus": "BLOCKED" if m["detailedMergeStatus"] == "DISCUSSIONS_NOT_RESOLVED" else None,
         "reviewThreads": {"nodes": [{"isResolved": False}] * max(open_threads, 0)},
         "reviewDecision": "APPROVED" if approved else "REVIEW_REQUIRED",  # never None: GitLab says when it's enough
@@ -742,12 +742,12 @@ def test():
     assert change_type(True, {"issue": 1}, [], {**snap, "issue": iss}, {}) == "linked"
     checks += 4
     # GitLab MRs become GitHub-shaped nodes; the status rules then read them the same way
-    user = lambda who, bot=False: {"username": who, "bot": bot, "human": not bot}
+    user = lambda who, bot=False: {"username": who, "human": not bot}
     note = lambda t, who, action=None, body="", bot=False: {"url": f"n{t}", "createdAt": t, "system": action is not None,
         "body": body, "systemNoteMetadata": action and {"action": action}, "author": user(who, bot)}
     def mr(author="me", notes=(), reviewers=(), approved_by=(), left=0, pipeline="SUCCESS", **kw):
         return {"id": "gid://gitlab/MergeRequest/1", "iid": "7", "title": "t", "webUrl": "u", "createdAt": "0",
-                "draft": False, "conflicts": False, "mergeStatusEnum": "CAN_BE_MERGED", "detailedMergeStatus": "MERGEABLE",
+                "draft": False, "conflicts": False, "detailedMergeStatus": "MERGEABLE",
                 "approvalsLeft": left, "resolvableDiscussionsCount": 0, "resolvedDiscussionsCount": 0,
                 "project": {"fullPath": "grp/sub/web"}, "author": user(author),
                 "approvedBy": {"nodes": [user(u) for u in approved_by]},
