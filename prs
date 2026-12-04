@@ -35,7 +35,7 @@ ORGS = [o for o in os.environ.get("PRS_ORGS", "").split(",") if o]  # empty: eve
 TEAMS = os.environ.get("PRS_TEAM_REVIEWS", "1") != "0"  # 0: hide PRs that only involve me via a team review request
 NAMES = {"github": "GitHub", "gitlab": "GitLab"}
 ORIGINS = list(dict.fromkeys(o.strip().lower() for o in (os.environ.get("PRS_ORIGINS") or "github").split(",") if o.strip()))
-if set(ORIGINS) - set(NAMES):
+if not ORIGINS or set(ORIGINS) - set(NAMES):  # "" is the default, but " , " names nothing
     sys.exit(f"PRS_ORIGINS={os.environ.get('PRS_ORIGINS')}: use github, gitlab or github,gitlab")
 SHOW_ORIGIN = os.environ.get("PRS_SHOW_ORIGIN", "").lower()  # live view, o: show only this origin ("" = all)
 SHOW_ORIGIN = SHOW_ORIGIN if SHOW_ORIGIN in ORIGINS else ""
@@ -405,7 +405,9 @@ def sync():
     """Fetch every origin; log what the ones that answered changed. -> (changes, this sync's error or None).
     One failing origin leaves the others' PRs syncing: its error goes to sync-error.txt, and only when all
     fail does this raise."""
-    board, _ = replay()  # who may have left; diff_live re-reads the board under the lock
+    with open(LOG, "a") as fh:  # who may have left; a shared lock so a sync writing alongside isn't half read
+        fcntl.flock(fh, fcntl.LOCK_SH)
+        board, _ = replay()  # diff_live re-reads it under the exclusive lock
 
     def one(origin):  # everything an origin needs from its server, so any failure stays with that origin
         try:
@@ -903,6 +905,11 @@ def test():
         LOG, ERR, TEAMS, ORIGINS, SHOW_ORIGIN, fetch_saved, gone_saved = saved
         FETCH.update(fetch_saved)
         GONE.update(gone_saved)
+    for value, code in [(" , ", 1), ("", 0), ("github,github", 0), ("gitlab,bitbucket", 1)]:
+        r = subprocess.run([sys.executable, os.path.realpath(__file__), "show"], capture_output=True,
+                           env={**os.environ, "PRS_ORIGINS": value})
+        assert r.returncode == code and (b"ORIGIN" not in r.stdout), (value, r.returncode, r.stdout[:200])
+    checks += 4
     print(f"ok {len(cases)} status cases + {len(gl_cases)} GitLab cases + {checks} helper checks")
 
 if __name__ == "__main__":
@@ -927,8 +934,7 @@ if __name__ == "__main__":
     elif cmd == "once" or not sys.stdout.isatty():  # piped / /prs skill: one shot
         # reuse the last sync by anyone (e.g. a live view) unless it is older than PRS_MAX_AGE minutes
         _, last = replay()
-        if ("--force" in sys.argv or not last or last_error()  # a failed origin is retried at once
-                or secs_since(last) > 60 * int(os.environ.get("PRS_MAX_AGE", "30"))):
+        if "--force" in sys.argv or not last or secs_since(last) > 60 * int(os.environ.get("PRS_MAX_AGE", "30")):
             try:
                 sync()
             except SyncError:
