@@ -441,6 +441,22 @@ def fmt_change(e, urls=None):
     return link(f.get("link") or urls.get(e["id"]), line) if urls is not None else line
 
 
+def notify(changes):
+    """Desktop notification for a sync that changed something: macOS or Linux (notify-send), else nothing."""
+    if not changes:
+        return
+    title = f"prs: {len(changes)} change" + ("s" if len(changes) > 1 else "")
+    body = "\n".join(" ".join(fmt_change(e).split()) for e in sorted(changes, key=when, reverse=True))
+    if sys.platform == "darwin":  # argv, not string-built AppleScript: titles may hold quotes
+        cmd = ["osascript", "-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
+               "-e", "end run", title, body]
+    elif shutil.which("notify-send"):
+        cmd = ["notify-send", title, body]
+    else:
+        return
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 CHANGE_COLS = f"{'WHEN':>7}  {'PR':<26} {'TYPE':<11}  {'BY':<14} NEXT"  # header for fmt_change lines
 
 
@@ -679,7 +695,8 @@ if __name__ == "__main__":
         signal.signal(signal.SIGWINCH, lambda *_: os.write(wake_w, b"."))
         def bg_sync():
             try:
-                sync()
+                hide = hidden_ids()
+                notify([e for e in sync() if visible(e) and e["id"] not in hide])
                 state["err"] = None
             except Exception as ex:  # rate limit / network blip: keep showing the last known board
                 state["err"] = ex

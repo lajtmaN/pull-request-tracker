@@ -20,7 +20,7 @@ review was requested from them or they have reviewed. Settings live in the git-i
 Sections: YOUR MOVE (n) and THEIR MOVE (n), each with its own column header row; "synced … ago" is the last line (live: in the footer):
 PR · WHOSE PR (`mine` or the author) · AGE (since last human activity) · STATUS (≤32 chars, cut with …) ·
 TITLE · ISSUE (the PR's Development-section issue, `—` if none). Rows newest activity first.
-PRs with `team` set are hidden while `PRS_TEAM_REVIEWS=0` (live view: `t` toggles it, footer shows it). Live view: Enter syncs now.
+PRs with `team` set are hidden while `PRS_TEAM_REVIEWS=0` (live view: `t` toggles it, footer shows it). Live view: Enter syncs now; a sync with visible changes sends one desktop notification (`notify()`: osascript / notify-send).
 
 ## Status rules (the `status()` function, run `prs test` after changing it)
 STATUS text: under YOUR MOVE an instruction to the user, under THEIR MOVE "<who> to <verb>"; reasons go in
