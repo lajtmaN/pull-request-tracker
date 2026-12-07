@@ -25,6 +25,7 @@ synced 12s ago · next sync in 48s (every 60s) · Ctrl-C to quit
 
 In a terminal that supports it, every row is a link: click a PR to open it, an issue to open the issue, and a
 recent change to jump straight to the review or comment behind it.
+The ISSUE column is left out while no PR on the board links an issue.
 
 ## Requirements
 

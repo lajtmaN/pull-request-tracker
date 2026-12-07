@@ -22,7 +22,7 @@ into a GitHub search node, so `status()` and everything after it serve both. Set
 ## Board
 Sections: YOUR MOVE (n) and THEIR MOVE (n), each with its own column header row; "synced … ago" is the last line (live: in the footer):
 PR · ORIGIN (github/gitlab, only when `PRS_ORIGINS` has both) · WHOSE PR (`mine` or the author) · AGE (since last human activity) · STATUS (≤32 chars, cut with …) ·
-TITLE · ISSUE (the PR's Development-section issue, `—` if none). Rows newest activity first.
+TITLE · ISSUE (the PR's Development-section issue, `—` if none; the column is hidden while no shown PR has one). Rows newest activity first.
 PRs with `team` set are hidden while `PRS_TEAM_REVIEWS=0` (live view: `t` toggles it, footer shows it). With both origins,
 `PRS_SHOW_ORIGIN` / live `o` shows all, only GitHub or only GitLab (footer shows it); PRs of an origin not in
 `PRS_ORIGINS` are hidden, not dropped. All filters go through `shown()`. Live view: Enter syncs now.
