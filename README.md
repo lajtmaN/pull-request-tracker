@@ -85,7 +85,7 @@ an approval, "requested changes" is changes requested, an unapproval withdraws a
 but the author counts as a review comment. The PR is approved when GitLab's approval rules are met. A GitLab PR shows up
 while you are its author or an assigned reviewer; commenting or approving without being a reviewer doesn't add it
 (GitLab's API can't search by "reviewed by me"). GitLab has no team review requests, and its GraphQL API has no link from a merge request to the issues it closes, so the ISSUE
-column is `—` for GitLab PRs and closed GitLab PRs show no closer.
+column is `—` for GitLab PRs (or left out, when no PR on the board has one) and closed GitLab PRs show no closer.
 
 ## How it works
 
