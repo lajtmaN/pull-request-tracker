@@ -617,14 +617,14 @@ def show(live=False):
     board, last = replay()
     multi = len(ORIGINS) > 1  # an ORIGIN column after PR
     rows = sorted((r for r in board.values() if shown(r)), key=lambda r: r["at"], reverse=True)
-    issues = any(r.get("issue") for r in rows)  # no ISSUE column while no shown PR has one
+    # distinct colors per issue; sorted keys keep them stable while the set of issues is unchanged
+    keys = sorted({r["issue"]["key"] for r in rows if r.get("issue")})
+    issues = bool(keys)  # no ISSUE column while no shown PR has one
     free = shutil.get_terminal_size().columns - 84 - 7 * multi  # 82 before the title, 2 between title and issue
     tw = max(20, free * 3 // 5 if issues else free) if live else 50  # the title gets more, or all without issues
     iw = max(20, free - tw) if live else 35
     me = [r for r in rows if r["wait"] == "ME"]
     them = [r for r in rows if r["wait"] == "THEM"]
-    # distinct colors per issue; sorted keys keep them stable while the set of issues is unchanged
-    keys = sorted({r["issue"]["key"] for r in rows if r.get("issue")})
     issue_color = {k: PALETTE[i % len(PALETTE)] for i, k in enumerate(keys)}
     for label, grp, color in (("YOUR MOVE", me, ME_COLOR), ("THEIR MOVE", them, THEM_COLOR)):
         if grp is them:
@@ -645,7 +645,7 @@ def show(live=False):
             row = f"{short(r['key']):<26}{origin} {whose} {ago}  {why}  {title:<{tw}}"
             issue = r.get("issue")
             itext = paint(issue_text(issue, iw), issue_color[issue["key"]] if issue else "2", live) if issues else ""
-            print(f"  {link(r['url'], row)}  {link((issue or {}).get('url'), itext)}" if live
+            print(f"  {link(r['url'], row)}" + f"  {link((issue or {}).get('url'), itext)}" * issues if live
                   else f"  {row}  {itext}".rstrip())
     if not live:  # the live view puts this in its footer
         print(f"\n{synced_text(last, live)}")
@@ -860,14 +860,27 @@ def test():
                 show()
             return out.getvalue()
         assert "web!7" in board() and " gitlab " in board() and "ORIGIN" in board(), board()
-        assert "ISSUE" not in board()  # no shown PR links an issue: no ISSUE column
+        # no shown PR links an issue: no ISSUE column, no "—" cells, no trailing padding
+        assert "ISSUE" not in board() and not any(l.endswith((" ", "—")) for l in board().splitlines()), board()
+        cols = os.environ.get("COLUMNS")
+        os.environ["COLUMNS"] = "200"
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                show(live=True)
+        finally:
+            os.environ.pop("COLUMNS") if cols is None else os.environ.update(COLUMNS=cols)
+        assert " t" + " " * (200 - 84 - 7 - 1) + "\033]8;;\033\\\n" in out.getvalue(), out.getvalue()  # live: the title takes it all
         iss = {"key": "r#5", "title": "i", "url": "iu", "more": 0}
-        FETCH["github"] = lambda: (me, {"a": p, "b": {**p, "closingIssuesReferences": {"totalCount": 1, "nodes": [
-            {"number": 5, "title": "i", "url": "iu", "repository": {"name": "r"}}]}}}, {"a"})
+        linked = {**p, "closingIssuesReferences": {"totalCount": 1, "nodes": [
+            {"number": 5, "title": "i", "url": "iu", "repository": {"name": "r"}}]}}
+        FETCH["github"] = lambda: (me, {"a": p, "b": linked}, {"a"})
         sync()
         assert "ISSUE" in board() and "r#5: i" in board() and replay()[0]["b"]["issue"] == iss, board()
-        FETCH["github"] = lambda: (me, {"a": p, "b": p}, {"a"})
+        FETCH["github"] = lambda: (me, {"a": linked, "b": p}, {"a"})
         sync()
+        TEAMS = False  # the only PR with an issue is a hidden team request
+        assert "ISSUE" not in board(), board()
+        TEAMS = True
         TEAMS = False
         assert hidden_ids() == {"a"}
         assert board().count("r#1") == 1, board()
@@ -907,7 +920,7 @@ def test():
         FETCH.update(github=lambda: (me, {}, set()), gitlab=lambda: ("me", {}, set()))
         GONE.update(github=lambda ids: asked.extend(ids) or [None] * len(ids), gitlab=fails(AssertionError("asked gitlab")))
         assert sync()[1] is None and asked == ["old"] and hidden_ids() == set()
-        checks += 14
+        checks += 16
     finally:
         for f in (tmp + ".jsonl", tmp + ".err"):
             if os.path.exists(f):
