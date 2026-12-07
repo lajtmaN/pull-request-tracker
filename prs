@@ -861,7 +861,7 @@ def test():
             return out.getvalue()
         assert "web!7" in board() and " gitlab " in board() and "ORIGIN" in board(), board()
         # no shown PR links an issue: no ISSUE column, no "—" cells, no trailing padding
-        assert "ISSUE" not in board() and not any(l.endswith((" ", "—")) for l in board().splitlines()), board()
+        assert "ISSUE" not in board() and not any(l.endswith(" ") or l.endswith("—") and l != "  —" for l in board().splitlines()), board()  # "  —" = empty group
         cols = os.environ.get("COLUMNS")
         os.environ["COLUMNS"] = "200"
         try:
