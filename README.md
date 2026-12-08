@@ -25,6 +25,7 @@ synced 12s ago · next sync in 48s (every 60s) · Ctrl-C to quit
 
 In a terminal that supports it, every row is a link: click a PR to open it, an issue to open the issue, and a
 recent change to jump straight to the review or comment behind it.
+The ISSUE column is left out while no PR on the board links an issue.
 
 ## Requirements
 
@@ -84,7 +85,7 @@ an approval, "requested changes" is changes requested, an unapproval withdraws a
 but the author counts as a review comment. The PR is approved when GitLab's approval rules are met. A GitLab PR shows up
 while you are its author or an assigned reviewer; commenting or approving without being a reviewer doesn't add it
 (GitLab's API can't search by "reviewed by me"). GitLab has no team review requests, and its GraphQL API has no link from a merge request to the issues it closes, so the ISSUE
-column is `—` for GitLab PRs and closed GitLab PRs show no closer.
+column is `—` for GitLab PRs (or left out, when no PR on the board has one) and closed GitLab PRs show no closer.
 
 ## How it works
 
