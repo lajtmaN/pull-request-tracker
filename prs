@@ -546,6 +546,11 @@ def short(key):
     return key.removeprefix(os.environ.get("PRS_STRIP_PREFIX", ""))  # e.g. a shared repo-name prefix
 
 
+def key_width(keys):
+    """PR column width: 26, or the longest key shown; cutting a key would hide its number."""
+    return max([26, *(len(short(k)) for k in keys)])
+
+
 def link(url, text):
     """OSC 8 hyperlink: clickable in terminals that support it."""
     return f"\033]8;;{url}\033\\{text}\033]8;;\033\\" if url else text
@@ -563,9 +568,10 @@ def next_step(why):
     return re.sub(r" \(.*\)$", "", why)
 
 
-def fmt_change(e, urls=None):
+def fmt_change(e, urls=None, pw=26):
     """One recent-changes line: when · PR · type (what happened) · by (who) · next step it left the PR on.
-    urls: PR id -> url; when given (live mode) the line is colored and links to the review/comment or the PR."""
+    urls: PR id -> url; when given (live mode) the line is colored and links to the review/comment or the PR.
+    pw: PR column width, the key_width() of the lines printed together."""
     f = e["f"]
     if e["ev"] == "gone":
         typ = f["why"]
@@ -580,11 +586,13 @@ def fmt_change(e, urls=None):
     who = paint(f"{by[:14]:<14}", person_color(by), live)
     what = paint(what, ME_COLOR if f.get("wait") == "ME" and e["ev"] == "set" else "", live)
     ago = paint(f"{age(when(e)) + ' ago':>7}", age_color(when(e)), live)
-    line = f"{ago}  {short(e['key']):<26} {col}  {who} {what}".rstrip()
+    line = f"{ago}  {short(e['key']):<{pw}} {col}  {who} {what}".rstrip()
     return link(f.get("link") or urls.get(e["id"]), line) if urls is not None else line
 
 
-CHANGE_COLS = f"{'WHEN':>7}  {'PR':<26} {'TYPE':<11}  {'BY':<14} NEXT"  # header for fmt_change lines
+def change_cols(pw):
+    """Header for fmt_change lines."""
+    return f"{'WHEN':>7}  {'PR':<{pw}} {'TYPE':<11}  {'BY':<14} NEXT"
 
 
 # 256-color mid tones that read on dark and light backgrounds; used for issues and people
@@ -620,7 +628,8 @@ def show(live=False):
     # distinct colors per issue; sorted keys keep them stable while the set of issues is unchanged
     keys = sorted({r["issue"]["key"] for r in rows if r.get("issue")})
     issues = bool(keys)  # no ISSUE column while no shown PR has one
-    free = shutil.get_terminal_size().columns - 84 - 7 * multi  # 82 before the title, 2 between title and issue
+    pw = key_width(r["key"] for r in rows)
+    free = shutil.get_terminal_size().columns - pw - 59 - 7 * multi  # pw + 57 before the title, 2 between title and issue
     tw = max(20, free * 3 // 5 if issues else free) if live else 50  # the title gets more, or all without issues
     iw = max(20, free - tw) if live else 35
     me = [r for r in rows if r["wait"] == "ME"]
@@ -629,8 +638,8 @@ def show(live=False):
     for label, grp, color in (("YOUR MOVE", me, ME_COLOR), ("THEIR MOVE", them, THEM_COLOR)):
         if grp is them:
             print()
-        print(paint(f"{f'{label} ({len(grp)})':<28}", color, live) +  # at the left edge; rows are indented by 2
-              dim(f"{' ORIGIN' * multi} {'WHOSE PR':<13} {'AGE':>3}  {'STATUS':<32}  {'TITLE':<{tw}}{'  ISSUE' * issues}".rstrip(), live))
+        print(paint(f"{f'{label} ({len(grp)})':<{pw + 2}}", color, live) +  # at the left edge; rows are indented by 2
+              dim(f"{' ORIGIN' * multi} {'WHOSE PR':<13} {'AGE':>4}  {'STATUS':<32}  {'TITLE':<{tw}}{'  ISSUE' * issues}".rstrip(), live))
         for r in grp or [None]:
             if not r:
                 print("  —")
@@ -638,11 +647,11 @@ def show(live=False):
             title = r["title"] if len(r["title"]) <= tw else r["title"][:tw - 1] + "…"
             whose = "mine" if r["role"] == "A" else r.get("author", "?")
             whose = paint(f"{whose[:13]:<13}", "" if r["role"] == "A" else person_color(whose), live)
-            ago = paint(f"{age(r['at']):>3}", age_color(r["at"]), live)
+            ago = paint(f"{age(r['at']):>4}", age_color(r["at"]), live)
             why = r["why"] if len(r["why"]) <= 32 else r["why"][:31] + "…"
             why = paint(f"{why:<32}", "1" if r["wait"] == "ME" else "", live)
             origin = f" {r.get('origin', 'github'):<6}" * multi
-            row = f"{short(r['key']):<26}{origin} {whose} {ago}  {why}  {title:<{tw}}"
+            row = f"{short(r['key']):<{pw}}{origin} {whose} {ago}  {why}  {title:<{tw}}"
             issue = r.get("issue")
             itext = paint(issue_text(issue, iw), issue_color[issue["key"]] if issue else "2", live) if issues else ""
             print(f"  {link(r['url'], row)}" + f"  {link((issue or {}).get('url'), itext)}" * issues if live
@@ -869,7 +878,14 @@ def test():
                 show(live=True)
         finally:
             os.environ.pop("COLUMNS") if cols is None else os.environ.update(COLUMNS=cols)
-        assert " t" + " " * (200 - 84 - 7 - 1) + "\033]8;;\033\\\n" in out.getvalue(), out.getvalue()  # live: the title takes it all
+        assert " t" + " " * (200 - 85 - 7 - 1) + "\033]8;;\033\\\n" in out.getvalue(), out.getvalue()  # live: the title takes it all
+        # a key longer than the PR column widens it for every row and the header, instead of shifting its own row
+        FETCH["github"] = lambda: (me, {"a": p, "b": {**p, "title": "t1", "repository": {"nameWithOwner": "o/" + "x" * 40}}}, {"a"})
+        sync()
+        cells = [l.index("WHOSE PR") if "WHOSE PR" in l else l.index(" bob ") + 1 for l in board().splitlines() if "WHOSE PR" in l or "#1 " in l]
+        assert len(cells) == 4 and len(set(cells)) == 1, board()  # 2 headers + 2 rows
+        chg = {"ev": "gone", "ts": now(), "f": {"why": "merged"}}
+        assert len({fmt_change({**chg, "key": k}, pw=44).index("merged") for k in ("r#1", "x" * 40 + "#1")} | {change_cols(44).index("TYPE")}) == 1
         iss = {"key": "r#5", "title": "i", "url": "iu", "more": 0}
         linked = {**p, "closingIssuesReferences": {"totalCount": 1, "nodes": [
             {"number": 5, "title": "i", "url": "iu", "repository": {"name": "r"}}]}}
@@ -920,7 +936,7 @@ def test():
         FETCH.update(github=lambda: (me, {}, set()), gitlab=lambda: ("me", {}, set()))
         GONE.update(github=lambda ids: asked.extend(ids) or [None] * len(ids), gitlab=fails(AssertionError("asked gitlab")))
         assert sync()[1] is None and asked == ["old"] and hidden_ids() == set()
-        checks += 16
+        checks += 18
     finally:
         for f in (tmp + ".jsonl", tmp + ".err"):
             if os.path.exists(f):
@@ -943,15 +959,17 @@ if __name__ == "__main__":
         show()
     elif cmd == "log":
         lines = [json.loads(l) for l in open(LOG)] if os.path.exists(LOG) else []
-        print(CHANGE_COLS)
         hide = hidden_ids()
-        for e in sorted([e for e in lines if visible(e) and e["id"] not in hide][-int(sys.argv[2] if len(sys.argv) > 2 else 20):], key=when, reverse=True):
-            print(fmt_change(e))
+        changes = [e for e in lines if visible(e) and e["id"] not in hide][-int(sys.argv[2] if len(sys.argv) > 2 else 20):]
+        pw = key_width(e["key"] for e in changes)
+        print(change_cols(pw))
+        for e in sorted(changes, key=when, reverse=True):
+            print(fmt_change(e, pw=pw))
     elif cmd == "sync":
         (changes, err), hide = sync(), hidden_ids()
+        changes = [e for e in changes if visible(e) and e["id"] not in hide]
         for e in changes:
-            if visible(e) and e["id"] not in hide:
-                print(fmt_change(e))
+            print(fmt_change(e, pw=key_width(e["key"] for e in changes)))
         if err:  # one origin failed, the others synced
             sys.exit(f"SyncError: {err}")
     elif cmd == "once" or not sys.stdout.isatty():  # piped / /prs skill: one shot
@@ -970,13 +988,14 @@ if __name__ == "__main__":
             with LOG_LOCK, contextlib.redirect_stdout(buf):
                 show(live=True)
                 print("\n" + paint("RECENT CHANGES", "1"))
-                print("  " + dim(CHANGE_COLS, True))
                 lines = open(LOG).readlines() if os.path.exists(LOG) else []
                 hide = hidden_ids()
                 changes = [e for e in map(json.loads, lines) if visible(e) and e["id"] not in hide]
                 urls = {e["id"]: e["f"]["url"] for e in changes if "url" in e["f"]}  # also covers gone PRs
+                pw = key_width(e["key"] for e in changes[-10:])
+                print("  " + dim(change_cols(pw), True))
                 for e in sorted(changes[-10:], key=when, reverse=True):  # last 10, newest first
-                    print("  " + fmt_change(e, urls))
+                    print("  " + fmt_change(e, urls, pw))
                 teams = paint("on", "1;32") if TEAMS else paint("off (only requests to you)", "1;33")  # green / yellow
                 origins = (f" · showing: {paint(NAMES[SHOW_ORIGIN] + ' only', '1;33') if SHOW_ORIGIN else paint('all', '1;32')}, o to switch"
                            if len(ORIGINS) > 1 else "")
