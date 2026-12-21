@@ -176,8 +176,10 @@ def status(pr, me):
                 return "A", "THEM", f"{', '.join(pending) or 'another reviewer'} to review ({by})"
             note = f"; {n} open thread{'s' * (n != 1)}" if n and blocked else ""
             return "A", "ME", (f"merge (approved by {', '.join(approvers)}{note})" if approvers else f"merge (approved{note})")
-        if talk and talk[-1][1] != me:
-            _, who, kind, st, _ = talk[-1]
+        # My review request (or ready) after their activity hands the PR on: I have seen it.
+        acts = [e for e in ev if e[1] and (e[2] in ("review", "comment", "push") or e[1] == me)]
+        if acts and acts[-1][1] != me:
+            _, who, kind, st, _ = acts[-1]
             if st == "CHANGES_REQUESTED":
                 return "A", "ME", f"address changes from {who}"
             return "A", "ME", f"check commits from {who}" if kind == "push" else f"reply to {who}"
@@ -677,6 +679,7 @@ def test():
     push = lambda t, who: {"__typename": "PullRequestCommit", "commit": {"committedDate": t, "author": {"user": {"login": who}}}}
     rev = lambda t, who, st: {"__typename": "PullRequestReview", "submittedAt": t, "state": st, "author": {"__typename": "User", "login": who}}
     com = lambda t, who, typ="User": {"__typename": "IssueComment", "createdAt": t, "author": {"__typename": typ, "login": who}}
+    req = lambda t, who: {"__typename": "ReviewRequestedEvent", "createdAt": t, "actor": {"__typename": "User", "login": who}}
     assert "502 Bad Gateway" in str(sync_error("<html>\n<head><title>502 Bad Gateway</title></head>\n</html>"))
     assert str(sync_error("gh: Could not resolve host: api.github.com")) == "Could not resolve host: api.github.com"
     cases = [
@@ -698,6 +701,8 @@ def test():
         (pr(tl=[push("1", "me"), rev("2", "x", "CHANGES_REQUESTED")]), ("A", "ME", "address changes from x")),
         (pr(tl=[push("1", "me"), com("2", "x")]), ("A", "ME", "reply to x")),
         (pr(tl=[push("1", "me"), push("2", "x")]), ("A", "ME", "check commits from x")),
+        (pr(reqs=["y"], tl=[push("1", "x"), req("2", "me")]), ("A", "THEM", "y to review")),
+        (pr(reqs=["y"], tl=[req("1", "me"), push("2", "x")]), ("A", "ME", "check commits from x")),
         (pr(reqs=["x"], tl=[push("1", "me"), com("2", "ci", "Bot")]), ("A", "THEM", "x to review")),
         (pr(tl=[rev("2", "x", "COMMENTED"), push("3", "me")]), ("A", "THEM", "x to re-review")),
         (pr("bob", reqs=["me"]), ("R", "ME", "review (asked by bob)")),

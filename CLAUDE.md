@@ -32,7 +32,7 @@ STATUS text: under YOUR MOVE an instruction to the user, under THEIR MOVE "<who>
 parentheses so `next_step()` can strip them. Role internally: A = the user authored it, R = they review it.
 Author (A), first match wins: draft → ME "finish draft" · conflict → ME "resolve conflict" ·
 CI red → ME "fix failing CI" · approved (or, without required reviews, an approval and no open
-changes-requested) → ME "merge (approved by X)", with "; N open threads" added inside the parentheses when unresolved review threads block the merge · last review/comment/push by someone else → ME
+changes-requested) → ME "merge (approved by X)", with "; N open threads" added inside the parentheses when unresolved review threads block the merge · last review/comment/push by someone else, not followed by my review request or ready → ME
 "address changes from X" / "reply to X" / "check commits from X" · pending reviewers → THEM "X to review" ·
 earlier feedback answered, nobody requested → THEM "X to re-review" · else ME "request review".
 Reviewer (R): draft → THEM "bob to finish draft" · requested → ME "review (asked by bob)" ·
