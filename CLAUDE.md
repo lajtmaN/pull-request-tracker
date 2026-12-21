@@ -19,6 +19,11 @@ into a GitHub search node, so `status()` and everything after it serve both. Set
   (then back it up first and rewrite under the log's flock). To restore after
   a lost session or in the morning, just run `prs`: it replays the log and syncs.
 
+## README
+After any change to `prs`, `.env.example` or the skill, check `README.md` before committing: nothing it shows or
+describes (the example board and footer, commands, keys, settings, behaviour) may be wrong afterwards. It does not
+have to describe every new feature; it must not describe one that is no longer true.
+
 ## Board
 Sections: YOUR MOVE (n) and THEIR MOVE (n), each with its own column header row; "synced … ago" is the last line (live: in the footer):
 PR · ORIGIN (github/gitlab, only when `PRS_ORIGINS` has both) · WHOSE PR (`mine` or the author) · AGE (since last human activity) · STATUS (≤32 chars, cut with …) ·

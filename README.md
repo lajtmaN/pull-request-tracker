@@ -5,13 +5,13 @@ and the ones you're asked to review, and tells you for each one **whose move it 
 GitLab merge requests are called PRs here too.
 
 ```text
-YOUR MOVE (2)                WHOSE PR      AGE  STATUS                            TITLE                                               ISSUE
-  web-app#412                mine           3h  address changes from alice        feat(auth): remember the last used login method     web-app#398: Faster sign-in
-  api#88                     bob            1d  review (asked by bob)             fix(billing): round VAT per line, not per invoice   —
+YOUR MOVE (2)                WHOSE PR       AGE  STATUS                            TITLE                                               ISSUE
+  web-app#412                mine            3h  address changes from alice        feat(auth): remember the last used login method     web-app#398: Faster sign-in
+  api#88                     bob             1d  review (asked by bob)             fix(billing): round VAT per line, not per invoice   —
 
-THEIR MOVE (2)               WHOSE PR      AGE  STATUS                            TITLE                                               ISSUE
-  web-app#415                mine          40m  alice to review                   feat(settings): add a dark mode toggle              web-app#401: Dark mode
-  api#90                     carol          2d  carol to merge (you approved)     chore(deps): bump the HTTP client                   —
+THEIR MOVE (2)               WHOSE PR       AGE  STATUS                            TITLE                                               ISSUE
+  web-app#415                mine           40m  alice to review                   feat(settings): add a dark mode toggle              web-app#401: Dark mode
+  api#90                     carol           2d  carol to merge (you approved)     chore(deps): bump the HTTP client                   —
 
 RECENT CHANGES
      WHEN  PR                         TYPE         BY             NEXT
@@ -20,12 +20,13 @@ RECENT CHANGES
    1d ago  api#88                     requested    bob            you to review
    2d ago  api#90                     approved     you            carol to merge
 
-synced 12s ago · next sync in 48s (every 60s) · Ctrl-C to quit
+synced 12s ago · next sync in 48s (every 60s), Enter to sync now · team requests: on, t to toggle · Ctrl-C to quit
 ```
 
 In a terminal that supports it, every row is a link: click a PR to open it, an issue to open the issue, and a
 recent change to jump straight to the review or comment behind it.
-The ISSUE column is left out while no PR on the board links an issue.
+The ISSUE column is left out while no PR on the board links an issue, and the PR column widens to fit the longest
+PR name instead of cutting it.
 
 ## Requirements
 
